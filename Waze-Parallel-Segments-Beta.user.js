@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Waze Parallel Segments Beta
-// @version      2026.09.25.10
+// @version      2026.12.01.01
 // @description  Splits two-way segments into parallel one-way carriageways, and adjusts existing one-way segments to be parallel to a user-drawn guide line. Supports both left-hand and right-hand traffic countries.
 // @author       kid4rm90s & copilot (original author J0N4S13)
 // @include 	 /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor.*$/
@@ -13,7 +13,6 @@
 // @grant        unsafeWindow
 // @require 	 https://greasyfork.org/scripts/560385/code/WazeToastr.js
 // @require      https://cdn.jsdelivr.net/npm/@turf/turf@7/turf.min.js
-// @require      https://cdn.jsdelivr.net/gh/TheEditorX/wme-sdk-plus@0b212bcaddf3e7983b28b220d120e0dd687a74d1/wme-sdk-plus.js
 // @namespace    https://greasyfork.org/users/1087400
 /* 
 Original Author Thanks : J0N4S13 (jonathanserrario@gmail.com)
@@ -30,16 +29,20 @@ Migrated to WME SDK by kid4rm90s
 
     // ─── Script metadata ────────────────────────────────────────────────────────
     const updateMessage = `<strong>Whats new?</strong>.<br>` +
-        `Added "Make it parallel" feature: select one-way segments, draw a guide line between them without crossing, and they become parallel at the specified distance.<br><br>` +
+        `Migrated to official WME SDK async mode and native <code>Segments.connectSegments</code> (100% pure WME SDK — no legacy actions or external SDK wrappers).<br><br>` +
         `<em>Enjoy Mapping!</em>`;
     const scriptName = GM_info.script.name;
     const scriptVersion = GM_info.script.version;
     const downloadUrl = 'https://raw.githubusercontent.com/kid4rm90s/Waze-Parallel-Segments/Beta/Waze-Parallel-Segments-Beta.user.js';
     const forumURL = 'https://github.com/kid4rm90s/Waze-Parallel-Segments/issues';
 
-    // ─── Road type IDs ──────────────────────────────────────────────────────────
-    // Road types considered pedestrian (excluded from split)
-    const pedestrianRoadIds = [5, 10, 16];
+    // ─── Road type filtering ────────────────────────────────────────────────────
+    // Non-road / pedestrian / ferry types excluded from split and make-parallel:
+    // 5 = Walking Trail, 9 = Walkway, 10 = Pedestrian Boardwalk, 15 = Ferry,
+    // 16 = Stairway, 18 = Railroad, 19 = Runway/Taxiway. Combined with SDK seg.isDrivable.
+    const excludedRoadIds = [5, 9, 10, 15, 16, 18, 19];
+    const isEligibleSegment = (seg) =>
+        Boolean(seg) && seg.isDrivable !== false && !excludedRoadIds.includes(seg.roadType);
 
     // Minimum clearance (metres) the drawn guide line must leave past the
     // furthest projection of the selected segments, at both ends.
@@ -85,6 +88,7 @@ Migrated to WME SDK by kid4rm90s
         strMakeParallelFailed: "Could not make the segments parallel — the changes were rolled back. See the console for details.",
         strSplitFailed: "Could not split the segments — the changes were rolled back. See the console for details.",
         strDrawingInProgress: "A drawing is already in progress — finish or cancel it first.",
+        strEditingNotAllowed: "Editing is currently disabled in WME — unlock/zoom in or exit read-only mode first.",
         strWouldCollapse: "That distance collapses at least one selected segment to a point — nothing was changed. Try a smaller gap."
     };
 
@@ -96,69 +100,36 @@ Migrated to WME SDK by kid4rm90s
     let last_coord_right_first = null;
     let last_coord_right_last = null;
 
-    // ─── SDK instance ────────────────────────────────────────────────────────
+    // ─── SDK instance & async concurrency guards ─────────────────────────────
     let sdk = null;
+    let isRunning = false;
+    let selectionSeq = 0;
 
-    // ─── Transactions (WME SDK+ · Editing.Transactions) ──────────────────────
-    // The native SDK has no action-grouping API — sdk.Editing only exposes
-    // undo / redo / undoAll — so a multi-step edit produces one undo entry per
-    // mutation. sdk.Editing.doActions(), supplied by the wme-sdk-plus library
-    // @require'd above, dispatches every action raised inside a callback as a
-    // single MultiAction instead: ONE undo entry, and a throw discards the lot.
-    // See https://github.com/TheEditorX/wme-sdk-plus/wiki
-    //
-    // Deliberately drives begin/commit/cancel rather than doActions() itself, so a
-    // validation path can abort via `return false` instead of leaving an empty
-    // entry in the WME change log. (It also sidesteps doActions()'s refusal to
-    // accept async callbacks.)
-    const hasTransactions = () => typeof sdk?.Editing?.beginTransaction === 'function';
-
-    // Runs fn as a single transaction and returns its result. If fn returns false
-    // the transaction is cancelled rather than committed. When transaction support
-    // is unavailable the callback runs unwrapped — each mutation is then its own
-    // undo entry and there is no atomic rollback.
-    function withTransaction(description, fn) {
-        if (!hasTransactions()) {
-            return fn();
+    function setActionButtonsDisabled(disabled) {
+        for (const id of ['btnSplitSegments', 'btnMakeParallel']) {
+            const btn = document.getElementById(id);
+            if (!btn) continue;
+            if (disabled) btn.setAttribute('disabled', 'true');
+            else btn.removeAttribute('disabled');
         }
-        sdk.Editing.beginTransaction();
-        let result;
-        try {
-            result = fn();
-        } catch (ex) {
-            // Discards every action captured so far — this is the rollback.
-            try {
-                sdk.Editing.cancelTransaction();
-            } catch (cancelEx) {
-                console.error(`${scriptName} cancelTransaction failed:`, cancelEx);
-            }
-            throw ex;
-        }
-        if (result === false) {
-            sdk.Editing.cancelTransaction();
-            return result;
-        }
-        sdk.Editing.commitTransaction(description);
-        return result;
     }
 
+    // ─── Rollback helper (async WME SDK) ─────────────────────────────────────
     // Undoes our own mutations back to a previously recorded unsaved-change count.
-    // After a transaction cancel this is a no-op (the count is already restored), so
-    // it only does real work on the no-transaction-support fallback path.
-    function rollbackToUnsavedCount(unsavedBefore) {
+    async function rollbackToUnsavedCount(unsavedBefore) {
         // Re-read the live count every pass: WME may coalesce several of our
         // mutations into one undo entry, so a pre-computed step count would
         // over-revert and delete edits the user made before this run. Stop as
         // soon as the count stops falling, and cap the loop defensively.
-        for (let guard = 0; guard < 500 && sdk.Editing.getUnsavedChangesCount() > unsavedBefore; guard++) {
-            const before = sdk.Editing.getUnsavedChangesCount();
+        for (let guard = 0; guard < 500 && (await sdk.Editing.getUnsavedChangesCount()) > unsavedBefore; guard++) {
+            const before = await sdk.Editing.getUnsavedChangesCount();
             try {
-                sdk.Editing.undo();
+                await sdk.Editing.undo();
             } catch (undoEx) {
                 console.error(`${scriptName} rollback undo failed:`, undoEx);
                 break;
             }
-            if (sdk.Editing.getUnsavedChangesCount() >= before) break; // no progress
+            if ((await sdk.Editing.getUnsavedChangesCount()) >= before) break; // no progress
         }
     }
 
@@ -175,36 +146,26 @@ Migrated to WME SDK by kid4rm90s
     let isLeftHandTraffic = true;
 
     // Detects LHT/RHT for the current edit context.
-    // Primary:  segment → primaryStreetId → cityId → countryId → isLeftHandTraffic.
+    // Primary:  Segments.getAddress({ segmentId }) → address.country.isLeftHandTraffic.
     //           Tied to the segment's own data — reliable in cross-border areas.
-    // Fallback: sdk.DataModel.Countries.getTopCountry() — viewport-based, used at
-    //           init before any segment is available, or if the chain is incomplete.
-    function detectTrafficSide(segmentId) {
-        // Primary: walk segment → street → city → country.
+    // Fallback: Countries.getTopCountry() — viewport-based, used at init before
+    //           any segment is available, or if the segment address has no country.
+    async function detectTrafficSide(segmentId) {
         if (segmentId != null) {
             try {
-                const seg = sdk.DataModel.Segments.getById({ segmentId });
-                if (seg?.primaryStreetId) {
-                    const street = sdk.DataModel.Streets.getById({ streetId: seg.primaryStreetId });
-                    if (street?.cityId) {
-                        const city = sdk.DataModel.Cities.getById({ cityId: street.cityId });
-                        if (city?.countryId) {
-                            const country = sdk.DataModel.Countries.getById({ countryId: city.countryId });
-                            if (country != null) {
-                                isLeftHandTraffic = country.isLeftHandTraffic ?? true;
-                                console.log(`${scriptName} Traffic side:`, isLeftHandTraffic ? 'LHT' : 'RHT', '— country (from segment chain):', country.name);
-                                return;
-                            }
-                        }
-                    }
+                const address = await sdk.DataModel.Segments.getAddress({ segmentId });
+                if (address?.country != null) {
+                    isLeftHandTraffic = address.country.isLeftHandTraffic ?? true;
+                    console.log(`${scriptName} Traffic side:`, isLeftHandTraffic ? 'LHT' : 'RHT', '— country (from segment address):', address.country.name);
+                    return;
                 }
             } catch (e) {
-                console.log(`${scriptName} Segment-chain country detection failed:`, e);
+                console.log(`${scriptName} Segment-address country detection failed:`, e);
             }
         }
         // Fallback: top country for the current map view.
         try {
-            const topCountry = sdk.DataModel.Countries.getTopCountry();
+            const topCountry = await sdk.DataModel.Countries.getTopCountry();
             if (topCountry != null) {
                 isLeftHandTraffic = topCountry.isLeftHandTraffic ?? true;
                 console.log(`${scriptName} Traffic side:`, isLeftHandTraffic ? 'LHT' : 'RHT', '— country (from getTopCountry):', topCountry.name);
@@ -218,34 +179,34 @@ Migrated to WME SDK by kid4rm90s
 
     // ─── Bootstrap ───────────────────────────────────────────────────────────
     function bootstrap() {
-        // SDK pattern: use unsafeWindow because @grant directives are present
-        unsafeWindow.SDK_INITIALIZED.then(initSdk);
+        const win = unsafeWindow || window;
+        if (win.SDK_INITIALIZED) {
+            win.SDK_INITIALIZED.then(initSdk).catch((err) => {
+                console.error(`${scriptName} SDK initialization failed:`, err);
+            });
+        } else {
+            console.warn(`${scriptName} SDK_INITIALIZED is undefined`);
+        }
     }
 
-    function initSdk() {
-        sdk = unsafeWindow.getWmeSdk({ scriptId: 'Waze-Parallel-Segments', scriptName: scriptName });
-        sdk.Events.once({ eventName: 'wme-ready' }).then(init);
+    async function initSdk() {
+        const win = unsafeWindow || window;
+        sdk = win.getWmeSdk({
+            scriptId: 'Waze-Parallel-Segments',
+            scriptName: scriptName,
+            mode: 'async'
+        });
+        if (await sdk.State.isReady()) {
+            await init();
+        } else {
+            sdk.Events.once({ eventName: 'wme-ready' }).then(init);
+        }
     }
 
     async function init() {
-        // wme-sdk-plus has to be initialised before any transaction is started, and
-        // only once the SDK itself is ready — hence here rather than in initSdk().
-        // Only the module we actually use is requested, so the library does not also
-        // install its middleware, XHR and event patches.
-        try {
-            if (typeof initWmeSdkPlus === 'function') {
-                await initWmeSdkPlus(sdk, { hooks: ['Editing.Transactions'] });
-                console.log(`${scriptName} wme-sdk-plus ready (Editing.Transactions)`);
-            } else {
-                console.warn(`${scriptName} wme-sdk-plus not loaded — splits and parallel runs will use one undo entry per change.`);
-            }
-        } catch (ex) {
-            console.error(`${scriptName} wme-sdk-plus init failed — continuing without transactions:`, ex);
-        }
-
         // Best-effort early detection — no segment yet, falls back to getTopCountry().
-        detectTrafficSide(null);
-        // Register for selection change events (SDK equivalent of selectionManager.events.register)
+        await detectTrafficSide(null);
+        // Register for selection change events (Events.on stays synchronous in async mode)
         sdk.Events.on({ eventName: 'wme-selection-changed', eventHandler: onSelectionChanged });
         // Run once on startup in case something is already selected
         onSelectionChanged();
@@ -253,11 +214,14 @@ Migrated to WME SDK by kid4rm90s
 
     // ─── Selection handler ───────────────────────────────────────────────────
     function onSelectionChanged() {
-        setTimeout(() => {
-            const selection = sdk.Editing.getSelection();
+        const seq = ++selectionSeq;
+        setTimeout(async () => {
+            if (seq !== selectionSeq) return;
+            const selection = await sdk.Editing.getSelection();
+            if (seq !== selectionSeq) return;
             if (selection && selection.objectType === 'segment') {
                 myTimer();
-                insertButtons();
+                await insertButtons(selection, seq);
             }
         }, 300);
     }
@@ -273,13 +237,15 @@ Migrated to WME SDK by kid4rm90s
         btnAB.innerHTML = 'A->B';
         btnAB.id = 'btnAB';
         btnAB.style.cssText = 'height: 20px;font-size:11px';
-        btnAB.onclick = function () {
-            const selection = sdk.Editing.getSelection();
-            if (!selection || selection.objectType !== 'segment') return;
+        btnAB.onclick = async function () {
+            const selection = await sdk.Editing.getSelection();
+            if (!selection || selection.objectType !== 'segment' || selection.ids.length === 0) return;
             const segId = selection.ids[0];
-            const seg = sdk.DataModel.Segments.getById({ segmentId: segId });
+            const [seg, center] = await Promise.all([
+                sdk.DataModel.Segments.getById({ segmentId: segId }),
+                sdk.Map.getMapCenter()
+            ]);
             if (!seg || !seg.isAtoB) return;  // isAtoB = fwdDirection only
-            const center = sdk.Map.getMapCenter();
             const text = center.lon.toFixed(6) + ',' + center.lat.toFixed(6) +
                 '|' + segId + '|TRUE|' + seg.fromNodeId + '|' + seg.toNodeId;
             GM_setClipboard(text);
@@ -289,13 +255,15 @@ Migrated to WME SDK by kid4rm90s
         btnBA.innerHTML = 'B->A';
         btnBA.id = 'btnBA';
         btnBA.style.cssText = 'height: 20px;font-size:11px';
-        btnBA.onclick = function () {
-            const selection = sdk.Editing.getSelection();
-            if (!selection || selection.objectType !== 'segment') return;
+        btnBA.onclick = async function () {
+            const selection = await sdk.Editing.getSelection();
+            if (!selection || selection.objectType !== 'segment' || selection.ids.length === 0) return;
             const segId = selection.ids[0];
-            const seg = sdk.DataModel.Segments.getById({ segmentId: segId });
+            const [seg, center] = await Promise.all([
+                sdk.DataModel.Segments.getById({ segmentId: segId }),
+                sdk.Map.getMapCenter()
+            ]);
             if (!seg || !seg.isBtoA) return;  // isBtoA = revDirection only
-            const center = sdk.Map.getMapCenter();
             const text = center.lon.toFixed(6) + ',' + center.lat.toFixed(6) +
                 '|' + segId + '|FALSE|' + seg.toNodeId + '|' + seg.fromNodeId;
             GM_setClipboard(text);
@@ -320,30 +288,35 @@ Migrated to WME SDK by kid4rm90s
     }
 
     // ─── insertButtons: inject split segment and make-parallel UI ────────────
-    function insertButtons() {
-
-        const selection = sdk.Editing.getSelection();
+    async function insertButtons(selectionArg, seq) {
+        const selection = selectionArg ?? await sdk.Editing.getSelection();
         if (!selection || selection.objectType !== 'segment' || selection.ids.length === 0) return;
 
-        // ── Check 1: split-segment conditions (all two-way, symmetrical lanes) ──
+        const segments = await Promise.all(
+            selection.ids.map((segId) => sdk.DataModel.Segments.getById({ segmentId: segId }))
+        );
+        if (seq !== undefined && seq !== selectionSeq) return;
+
+        // ── Check 1: split-segment conditions (all two-way, symmetrical lanes, drivable) ──
         let canSplit = true;
-        for (const segId of selection.ids) {
-            const seg = sdk.DataModel.Segments.getById({ segmentId: segId });
+        // ── Check 2: make-parallel conditions (all one-way, ≥2 segments, drivable) ────────
+        let canMakeParallel = selection.ids.length >= 2;
+
+        for (const seg of segments) {
             if (!seg) continue;
+            if (!isEligibleSegment(seg)) {
+                canSplit = false;
+                canMakeParallel = false;
+                continue;
+            }
             const fwdLanes = seg.fromLanesInfo?.numberOfLanes ?? 0;
             const revLanes = seg.toLanesInfo?.numberOfLanes ?? 0;
-            if (fwdLanes !== revLanes) { canSplit = false; }
-            if (!seg.isTwoWay) { canSplit = false; }
-            if (pedestrianRoadIds.includes(seg.roadType)) { canSplit = false; }
-        }
-
-        // ── Check 2: make-parallel conditions (all one-way, ≥2 segments) ────
-        let canMakeParallel = selection.ids.length >= 2;
-        for (const segId of selection.ids) {
-            const seg = sdk.DataModel.Segments.getById({ segmentId: segId });
-            if (!seg) continue;
-            if (seg.isTwoWay) { canMakeParallel = false; break; }
-            if (pedestrianRoadIds.includes(seg.roadType)) { canMakeParallel = false; break; }
+            if (fwdLanes !== revLanes || !seg.isTwoWay) {
+                canSplit = false;
+            }
+            if (seg.isTwoWay) {
+                canMakeParallel = false;
+            }
         }
 
         if (!canSplit && !canMakeParallel) return;
@@ -416,18 +389,30 @@ Migrated to WME SDK by kid4rm90s
         const parallelBtn = document.getElementById('btnMakeParallel');
         if (splitBtn) splitBtn.style.display = canSplit ? '' : 'none';
         if (parallelBtn) parallelBtn.style.display = canMakeParallel ? '' : 'none';
+        setActionButtonsDisabled(isRunning);
     }
 
     // ─── orderSegments: sort selected segment IDs from one end to the other ───
-    function orderSegments() {
-        const selection = sdk.Editing.getSelection();
-        if (!selection || selection.objectType !== 'segment') return [];
-        const selectedIds = selection.ids;
+    async function orderSegments(selectedIdsArg) {
+        let selectedIds = selectedIdsArg;
+        if (!selectedIds) {
+            const selection = await sdk.Editing.getSelection();
+            if (!selection || selection.objectType !== 'segment') return [];
+            selectedIds = selection.ids;
+        }
         console.log(`${scriptName} orderSegments: total selected =`, selectedIds.length, 'ids =', selectedIds);
+
+        const loadedSegs = await Promise.all(
+            selectedIds.map((segId) => sdk.DataModel.Segments.getById({ segmentId: segId }))
+        );
+        const segById = new Map();
+        for (let idx = 0; idx < selectedIds.length; idx++) {
+            segById.set(selectedIds[idx], loadedSegs[idx]);
+        }
 
         const nodeOccurrences = [];
         for (const segId of selectedIds) {
-            const seg = sdk.DataModel.Segments.getById({ segmentId: segId });
+            const seg = segById.get(segId);
             if (!seg) { console.log(`${scriptName} orderSegments: segment not found in model:`, segId); continue; }
             console.log(`${scriptName} orderSegments: seg ${segId} fromNode=${seg.fromNodeId} toNode=${seg.toNodeId}`);
             if (nodeOccurrences.length > 0) {
@@ -465,7 +450,7 @@ Migrated to WME SDK by kid4rm90s
             loopGuard++;
             let found = false;
             for (const segId of remaining) {
-                const seg = sdk.DataModel.Segments.getById({ segmentId: segId });
+                const seg = segById.get(segId);
                 if (!seg) { remaining.delete(segId); found = true; break; }
                 if (seg.fromNodeId === nextNodeId) {
                     console.log(`${scriptName} orderSegments: placed seg ${segId} (fromNode match, next=${seg.toNodeId})`);
@@ -493,134 +478,119 @@ Migrated to WME SDK by kid4rm90s
     }
 
     // ─── mainSplitSegments: entry point for split button ─────────────────────
-    function mainSplitSegments() {
-        const selection = sdk.Editing.getSelection();
-        if (selection && selection.ids.length > 1) {
+    async function mainSplitSegments() {
+        if (isRunning) return;
+        if (!(await sdk.Editing.isEditingAllowed())) {
+            WazeToastr.Alerts.error(scriptName, language.strEditingNotAllowed);
+            return;
+        }
+        const selection = await sdk.Editing.getSelection();
+        if (!selection || selection.objectType !== 'segment' || selection.ids.length === 0) return;
+
+        const selectedIds = [...selection.ids];
+        if (selectedIds.length > 1) {
             WazeToastr.Alerts.confirm(
                 scriptName,
                 language.strSelMoreSeg,
-                function () { executeSplit(); },
+                function () { executeSplit(selectedIds); },
                 function () { return; },
                 "Continue",
                 "Cancel"
             );
             return;
         }
-        executeSplit();
+        await executeSplit(selectedIds);
     }
 
-    // ─── executeSplit: core split logic ──────────────────────────────────────
-    // For single segment: pure WME SDK.
-    // For multiple connected segments: SDK for split+geometry+direction, but
-    // legacy Waze/Action/AddNode (with deferred-dispatch wrapper) to create the
-    // inter-segment junction nodes (no SDK splitSegment equivalent for
-    // multi-seg junctions). Turn-allowance uses sdk.DataModel.Nodes.allowNodeTurns
-    // for both single and multi-segment paths.
-    //
-    // CRITICAL: All AddNode actions MUST be collected and dispatched AFTER the
-    // full createSegments loop. Dispatching AddNode inside the loop corrupts the
-    // action-manager state before the next splitSegment call, causing segments
-    // after the first to fail silently.
-    function executeSplit() {
+    // ─── executeSplit: core split logic (100% pure async WME SDK) ────────────
+    // Phase 1 splits each segment in chain order, computes parallel carriageway
+    // geometries, and aligns interior junction endpoints onto the exact shared
+    // junction coordinate. Phase 2 connects each interior carriageway pair via
+    // sdk.DataModel.Segments.connectSegments and enables turns at editable nodes
+    // via sdk.DataModel.Nodes.allowNodeTurns.
+    async function executeSplit(selectedIdsArg) {
+        if (isRunning) return;
+        if (!(await sdk.Editing.isEditingAllowed())) {
+            WazeToastr.Alerts.error(scriptName, language.strEditingNotAllowed);
+            return;
+        }
+
         const distance = parseFloat(document.getElementById('segmentsDistance').value);
         console.log(`${scriptName} executeSplit start — distance:`, distance);
 
-        last_node_A = null;
-        last_node_B = null;
-        last_coord_left_first = null;
-        last_coord_left_last = null;
-        last_coord_right_first = null;
-        last_coord_right_last = null;
+        isRunning = true;
+        setActionButtonsDisabled(true);
 
-        const orderedSegIds = orderSegments();
-        console.log(`${scriptName} executeSplit: ordered segment IDs =`, orderedSegIds,
-            '(', orderedSegIds.length, 'of', sdk.Editing.getSelection()?.ids?.length, 'selected)');
-
-        if (orderedSegIds.length === 0) {
-            console.log(`${scriptName} executeSplit: nothing to split`);
-            return;
-        }
-
-        // Lazy traffic-side detection — use first segment for accurate per-segment chain lookup.
-        detectTrafficSide(orderedSegIds[0]);
-        console.log(`${scriptName} executeSplit: isLeftHandTraffic =`, isLeftHandTraffic);
-
-        const isMultiSeg = orderedSegIds.length > 1;
-
-        // AddNode has no SDK equivalent — must use legacy require.
-        // ModifyAllConnections → sdk.DataModel.Nodes.allowNodeTurns.
-        // UpdateObject(fwdTurnsLocked/revTurnsLocked) is NOT needed: those are UI-only
-        // verification flags; allowNodeTurns already sets the final turn state correctly.
-        let AddNodeLegacy = null;
-        if (isMultiSeg) {
-            console.log(`${scriptName} Multi-segment mode: loading legacy AddNode`);
-            try {
-                AddNodeLegacy = require('Waze/Action/AddNode');
-                console.log(`${scriptName} Legacy AddNode loaded OK`);
-            } catch (e) {
-                console.error(`${scriptName} Failed to load legacy AddNode:`, e);
-            }
-        }
-
-        // The whole mutation phase runs as ONE transaction: the split becomes a
-        // single undo entry, and a throw anywhere inside it discards every change
-        // instead of leaving a half-split road behind on the map.
-        let produced;
         try {
-            produced = withTransaction(
-                `Split ${orderedSegIds.length} segment(s)`,
-                () => executeSplitMutations(orderedSegIds, distance, isMultiSeg, AddNodeLegacy)
-            );
-        } catch (ex) {
-            console.error(`${scriptName} executeSplit failed — changes rolled back:`, ex);
-            WazeToastr.Alerts.error(scriptName, language.strSplitFailed);
-            return;
-        }
+            last_node_A = null;
+            last_node_B = null;
+            last_coord_left_first = null;
+            last_coord_left_last = null;
+            last_coord_right_first = null;
+            last_coord_right_last = null;
 
-        const { leftSegIds: splitLeft, rightSegIds: splitRight } = produced;
-        console.log(`${scriptName} executeSplit done — left segs:`, splitLeft, '/ right segs:', splitRight);
-        WazeToastr.Alerts.success(
-            scriptName,
-            `Successfully split ${splitLeft.length} segment${splitLeft.length > 1 ? 's' : ''} with ${distance}m gap!`
-        );
+            const currentSelection = selectedIdsArg
+                ? { ids: selectedIdsArg }
+                : await sdk.Editing.getSelection();
+            const rawIds = currentSelection?.ids ?? [];
+            const orderedSegIds = await orderSegments(rawIds);
+            console.log(`${scriptName} executeSplit: ordered segment IDs =`, orderedSegIds,
+                '(', orderedSegIds.length, 'of', rawIds.length, 'selected)');
+
+            if (orderedSegIds.length === 0) {
+                console.log(`${scriptName} executeSplit: nothing to split`);
+                return;
+            }
+
+            // Lazy traffic-side detection — use first segment for accurate per-segment address lookup.
+            await detectTrafficSide(orderedSegIds[0]);
+            console.log(`${scriptName} executeSplit: isLeftHandTraffic =`, isLeftHandTraffic);
+
+            const isMultiSeg = orderedSegIds.length > 1;
+            const unsavedBefore = await sdk.Editing.getUnsavedChangesCount();
+
+            let produced;
+            try {
+                produced = await executeSplitMutations(orderedSegIds, distance, isMultiSeg);
+            } catch (ex) {
+                console.error(`${scriptName} executeSplit failed — rolling back:`, ex);
+                await rollbackToUnsavedCount(unsavedBefore);
+                WazeToastr.Alerts.error(scriptName, language.strSplitFailed);
+                return;
+            }
+
+            const { leftSegIds: splitLeft, rightSegIds: splitRight } = produced;
+            console.log(`${scriptName} executeSplit done — left segs:`, splitLeft, '/ right segs:', splitRight);
+            if (splitLeft.length > 0) {
+                WazeToastr.Alerts.success(
+                    scriptName,
+                    `Successfully split ${splitLeft.length} segment${splitLeft.length > 1 ? 's' : ''} with ${distance}m gap!`
+                );
+            }
+        } finally {
+            isRunning = false;
+            setActionButtonsDisabled(false);
+        }
     }
 
     // ─── executeSplitMutations: the mutation phase of executeSplit ───────────
-    // Split out so it can be handed to withTransaction() as one synchronous
-    // callback without re-indenting it. Mutates the map and returns the produced
-    // segment IDs; it shares the module-level split state (last_node_A/B and the
-    // coord caches) with its caller.
-    function executeSplitMutations(orderedSegIds, distance, isMultiSeg, AddNodeLegacy) {
-        // AddNodeWrapper — mirrors the legacy version exactly.
-        // Delays getAffectedUniqueIds until the node actually exists, preventing
-        // the action manager from throwing when the node hasn't been created yet.
-        function AddNodeWrapper(point, segments) {
-            const base = new AddNodeLegacy(point, segments);
-            const origGetAffected = base.getAffectedUniqueIds.bind(base);
-            base.getAffectedUniqueIds = function (dataModel) {
-                return this.node ? origGetAffected(dataModel) : [];
-            };
-            // Remember what we asked for, so verifyAddNodes() can compare it against what
-            // the SDK reports once the action has run.
-            base.intendedPoint = point?.coordinates ? [...point.coordinates] : null;
-            base.intendedSegmentIds = segments
-                .map(s => (typeof s?.getID === 'function' ? s.getID() : s?.attributes?.id))
-                .filter(id => id != null);
-            return base;
-        }
-
-        // Move a carriageway's junction-side endpoint onto the computed junction point.
-        // Without this the previous carriageway keeps its own natural offset endpoint,
-        // which is a DIFFERENT point whenever the road bends at the junction — leaving the
-        // node, the previous carriageway and the new segment disagreeing about where the
-        // junction is.
-        function pullCarriagewayEnd(segmentId, sdkSeg, point, nodeCoord, label) {
-            if (!sdkSeg || !point || !nodeCoord) return;
+    // Mutates the map sequentially via async WME SDK calls and returns the
+    // produced segment IDs; shares module-level split state (last_node_A/B and
+    // the coord caches) with its caller while guarded by `isRunning`.
+    async function executeSplitMutations(orderedSegIds, distance, isMultiSeg) {
+        // Move a carriageway's junction-side endpoint onto the exact junction coordinate.
+        // Without this:
+        // 1) On a bend, the previous carriageway keeps its own natural offset endpoint,
+        //    leaving the previous carriageway and new segment disagreeing on the junction.
+        // 2) Segments.connectSegments throws InvalidStateError unless both segments share
+        //    a common endpoint coordinate, so sub-millimetre float differences are updated too.
+        async function pullCarriagewayEnd(segmentId, sdkSeg, pointCoord, refCoord, label) {
+            if (!sdkSeg || !pointCoord || !refCoord) return;
             const coords = sdkSeg.geometry.coordinates.map(c => [...c]);
-            const idx = nearestEndIndex(coords, nodeCoord).index;
-            if (distanceMetres(coords[idx], point) < 0.001) return;
-            coords[idx] = [...point];
-            sdk.DataModel.Segments.updateSegment({
+            const idx = nearestEndIndex(coords, refCoord).index;
+            if (coords[idx][0] === pointCoord[0] && coords[idx][1] === pointCoord[1]) return;
+            coords[idx] = [...pointCoord];
+            await sdk.DataModel.Segments.updateSegment({
                 segmentId,
                 geometry: { type: 'LineString', coordinates: coords }
             });
@@ -631,14 +601,13 @@ Migrated to WME SDK by kid4rm90s
         const rightSegIds = [];
         let connMode = null;
 
-        // Collect all actions for post-split dispatch — mirroring actionsToAdd in legacy.
-        // Dispatching these INSIDE the loop would corrupt the action manager before the
-        // next splitSegment call.
-        const actionsToAdd = [];
+        // Collect all interior carriageway pairs for Phase 2 connection once every
+        // split and endpoint alignment in Phase 1 is complete.
+        const connectionsToMake = [];
 
         for (let i = 0; i < orderedSegIds.length; i++) {
             const idsegment = orderedSegIds[i];
-            const segment = sdk.DataModel.Segments.getById({ segmentId: idsegment });
+            const segment = await sdk.DataModel.Segments.getById({ segmentId: idsegment });
             if (!segment) {
                 console.log(`${scriptName} executeSplit: segment not found in model (may already be split):`, idsegment);
                 continue;
@@ -652,8 +621,8 @@ Migrated to WME SDK by kid4rm90s
                 if (last_node_B === segment.toNodeId)   connMode = 'BB';
                 // connMode is only ever assigned, never cleared, so a pair that matches
                 // none of the four silently reuses the PREVIOUS iteration's mode. That
-                // would aim the endpoint adjustment (and the AddNode point) at the wrong
-                // end. Make it visible before deciding to skip the join instead.
+                // would aim the endpoint adjustment (and the connectSegments point) at the
+                // wrong end. Make it visible before deciding to skip the join instead.
                 if (!['AB', 'BA', 'AA', 'BB'].includes(connMode)) {
                     console.warn(`${scriptName} connMode UNRESOLVED at i=${i} (seg ${idsegment}) — no node matches lastA=${last_node_A} lastB=${last_node_B} against from=${segment.fromNodeId} to=${segment.toNodeId}; reusing "${connMode}"`);
                 }
@@ -676,7 +645,7 @@ Migrated to WME SDK by kid4rm90s
             // createSegments overwrites.
             let junctionSnap = null;
             if (i > 0 && isMultiSeg) {
-                junctionSnap = parallelJunctionSnap(
+                junctionSnap = await parallelJunctionSnap(
                     leftSegIds[leftSegIds.length - 1],
                     rightSegIds[rightSegIds.length - 1],
                     segment,
@@ -684,7 +653,7 @@ Migrated to WME SDK by kid4rm90s
                 );
             }
 
-            const segments = createSegments(segment, distance, connMode, junctionSnap);
+            const segments = await createSegments(segment, distance, connMode, junctionSnap);
             if (!segments) {
                 console.log(`${scriptName} executeSplit: createSegments returned null for segment`, idsegment);
                 continue;
@@ -700,19 +669,15 @@ Migrated to WME SDK by kid4rm90s
                 const prevLeftId  = leftSegIds[leftSegIds.length - 1];
                 const prevRightId = rightSegIds[rightSegIds.length - 1];
 
-                // SDK: read junction coordinates from updated geometry — GeoJSON-native,
-                // no W.userscripts.toGeoJSONGeometry conversion needed.
+                // SDK: read junction coordinates from updated geometry — GeoJSON-native.
                 // For BA/BB: curr-left first point; curr-right last point.
                 // For AB/AA: curr-left last point; curr-right first point.
-                const prevLeftSdk  = sdk.DataModel.Segments.getById({ segmentId: prevLeftId });
-                const currLeftSdk  = sdk.DataModel.Segments.getById({ segmentId: segments[0] });
-                const currRightSdk = sdk.DataModel.Segments.getById({ segmentId: segments[1] });
-                const prevRightSdk = sdk.DataModel.Segments.getById({ segmentId: prevRightId });
-                // Legacy WME objects still required as participants for the AddNode action.
-                const prevLeftWme  = W.model.segments.getObjectById(prevLeftId);
-                const currLeftWme  = W.model.segments.getObjectById(segments[0]);
-                const prevRightWme = W.model.segments.getObjectById(prevRightId);
-                const currRightWme = W.model.segments.getObjectById(segments[1]);
+                const [prevLeftSdk, currLeftSdk, currRightSdk, prevRightSdk] = await Promise.all([
+                    sdk.DataModel.Segments.getById({ segmentId: prevLeftId }),
+                    sdk.DataModel.Segments.getById({ segmentId: segments[0] }),
+                    sdk.DataModel.Segments.getById({ segmentId: segments[1] }),
+                    sdk.DataModel.Segments.getById({ segmentId: prevRightId })
+                ]);
 
                 let leftCoord  = null;
                 let rightCoord = null;
@@ -726,54 +691,58 @@ Migrated to WME SDK by kid4rm90s
                     // Fallback to cached coords if SDK can't find the segment yet.
                     // These MUST be the previous segment's cached junction ends — the same
                     // values createSegments() copied into this geometry — so the selection
-                    // has to follow junctionAtEnd() exactly. It previously took the OPPOSITE
-                    // end of both carriageways, which put the node a whole segment length
-                    // away and left WME to drag a segment across to meet it.
+                    // has to follow junctionAtEnd() exactly.
                     console.log(`${scriptName} SDK segment not found for coord read, falling back to cache. left:`, segments[0], 'right:', segments[1]);
                     const atEnd = junctionAtEnd(connMode);
                     leftCoord  = { type: 'Point', coordinates: atEnd ? last_coord_left_first  : last_coord_left_last };
                     rightCoord = { type: 'Point', coordinates: atEnd ? last_coord_right_last : last_coord_right_first };
                 }
 
-                console.log(`${scriptName} AddNode LEFT  coord=${JSON.stringify(leftCoord)}  segs: prev=${prevLeftId} curr=${segments[0]}  wme: prev=${!!prevLeftWme} curr=${!!currLeftWme}`);
-                console.log(`${scriptName} AddNode RIGHT coord=${JSON.stringify(rightCoord)} segs: prev=${prevRightId} curr=${segments[1]}  wme: prev=${!!prevRightWme} curr=${!!currRightWme}`);
+                console.log(`${scriptName} connectSegments LEFT  coord=${JSON.stringify(leftCoord)}  segs: prev=${prevLeftId} curr=${segments[0]}`);
+                console.log(`${scriptName} connectSegments RIGHT coord=${JSON.stringify(rightCoord)} segs: prev=${prevRightId} curr=${segments[1]}`);
 
-                // Both carriageways must END on the junction point, not just the new one:
-                // the previous carriageway still sits on its own natural offset endpoint,
-                // which is a different point whenever the road bends here. createSegments
-                // has already written the new segment's end from junctionSnap, so only the
-                // previous carriageway needs pulling.
-                pullCarriagewayEnd(prevLeftId,  prevLeftSdk,  junctionSnap?.left,  junctionSnap?.node, 'LEFT');
-                pullCarriagewayEnd(prevRightId, prevRightSdk, junctionSnap?.right, junctionSnap?.node, 'RIGHT');
+                // Both carriageways must END on the exact same junction coordinate so
+                // Segments.connectSegments sees a shared endpoint. createSegments already
+                // wrote the new segment's end, so pull the previous carriageway's facing end
+                // onto leftCoord/rightCoord (covering both junctionSnap and cache fallback).
+                const leftTarget  = junctionSnap?.left  ?? leftCoord?.coordinates;
+                const rightTarget = junctionSnap?.right ?? rightCoord?.coordinates;
+                await pullCarriagewayEnd(prevLeftId,  prevLeftSdk,  leftTarget,  junctionSnap?.node ?? leftTarget,  'LEFT');
+                await pullCarriagewayEnd(prevRightId, prevRightSdk, rightTarget, junctionSnap?.node ?? rightTarget, 'RIGHT');
 
-                // Measure the placement before dispatching, AFTER the pull so the check sees
-                // the geometry that will actually be used. The point is only correct if it
-                // sits on the facing end of BOTH segments being joined.
-                logAddNodeCheck('LEFT',  leftCoord,
+                // Measure the placement AFTER the pull so the check sees the exact geometry
+                // that will be handed to connectSegments.
+                const [prevLeftAfter, currLeftAfter, prevRightAfter, currRightAfter] = await Promise.all([
                     sdk.DataModel.Segments.getById({ segmentId: prevLeftId }),
-                    sdk.DataModel.Segments.getById({ segmentId: segments[0] }));
-                logAddNodeCheck('RIGHT', rightCoord,
+                    sdk.DataModel.Segments.getById({ segmentId: segments[0] }),
                     sdk.DataModel.Segments.getById({ segmentId: prevRightId }),
-                    sdk.DataModel.Segments.getById({ segmentId: segments[1] }));
+                    sdk.DataModel.Segments.getById({ segmentId: segments[1] })
+                ]);
+                logAddNodeCheck('LEFT',  leftCoord,  prevLeftAfter,  currLeftAfter);
+                logAddNodeCheck('RIGHT', rightCoord, prevRightAfter, currRightAfter);
 
                 // Where the node sits relative to the SHARED point, in the terms the map
                 // shows: straight junctions must be perpendicular to it.
-                logJunctionOffset('LEFT',  leftCoord,  junctionSnap?.node,
-                    sdk.DataModel.Segments.getById({ segmentId: prevLeftId }),
-                    sdk.DataModel.Segments.getById({ segmentId: segments[0] }), distance / 2);
-                logJunctionOffset('RIGHT', rightCoord, junctionSnap?.node,
-                    sdk.DataModel.Segments.getById({ segmentId: prevRightId }),
-                    sdk.DataModel.Segments.getById({ segmentId: segments[1] }), distance / 2);
+                logJunctionOffset('LEFT',  leftCoord,  junctionSnap?.node, prevLeftAfter,  currLeftAfter,  distance / 2);
+                logJunctionOffset('RIGHT', rightCoord, junctionSnap?.node, prevRightAfter, currRightAfter, distance / 2);
 
-                if (prevLeftWme && currLeftWme && leftCoord) {
-                    actionsToAdd.push(AddNodeWrapper(leftCoord, [prevLeftWme, currLeftWme]));
+                if (prevLeftAfter && currLeftAfter && leftCoord?.coordinates) {
+                    connectionsToMake.push({
+                        side: 'LEFT',
+                        segmentIds: [prevLeftId, segments[0]],
+                        point: leftCoord
+                    });
                 } else {
-                    console.log(`${scriptName} AddNode LEFT skipped — missing:`, { prevLeftWme: !!prevLeftWme, currLeftWme: !!currLeftWme, leftCoord });
+                    console.log(`${scriptName} connectSegments LEFT skipped — missing:`, { prevLeft: !!prevLeftAfter, currLeft: !!currLeftAfter, leftCoord });
                 }
-                if (prevRightWme && currRightWme && rightCoord) {
-                    actionsToAdd.push(AddNodeWrapper(rightCoord, [prevRightWme, currRightWme]));
+                if (prevRightAfter && currRightAfter && rightCoord?.coordinates) {
+                    connectionsToMake.push({
+                        side: 'RIGHT',
+                        segmentIds: [prevRightId, segments[1]],
+                        point: rightCoord
+                    });
                 } else {
-                    console.log(`${scriptName} AddNode RIGHT skipped — missing:`, { prevRightWme: !!prevRightWme, currRightWme: !!currRightWme, rightCoord });
+                    console.log(`${scriptName} connectSegments RIGHT skipped — missing:`, { prevRight: !!prevRightAfter, currRight: !!currRightAfter, rightCoord });
                 }
             }
 
@@ -781,41 +750,59 @@ Migrated to WME SDK by kid4rm90s
             rightSegIds.push(segments[1]);
         }
 
-        // ── Phase 2: dispatch all AddNode actions now that all segments are split.
+        // ── Phase 2: connect interior carriageway pairs via SDK connectSegments ──
+        const connectedNodeIds = [];
         if (isMultiSeg) {
-            console.log(`${scriptName} Dispatching ${actionsToAdd.length} AddNode action(s)`);
-            actionsToAdd.forEach(a => W.model.actionManager.add(a));
-
-            // Ask the SDK what those actions actually produced.
-            verifyAddNodes(actionsToAdd);
-
-            // SDK: allowNodeTurns replaces legacy ModifyAllConnections.
-            console.log(`${scriptName} Allowing turns at all nodes of produced segments via SDK`);
-            let nodeIdsSeen = 0;
-            for (const segId of [...leftSegIds, ...rightSegIds]) {
-                const seg = sdk.DataModel.Segments.getById({ segmentId: segId });
-                if (!seg) { console.log(`${scriptName} allowNodeTurns: SDK segment missing for seg`, segId); continue; }
-                // != null, not !== null: an unsaved segment can report these as undefined.
-                if (seg.fromNodeId != null) { nodeIdsSeen++; sdk.DataModel.Nodes.allowNodeTurns({ nodeId: seg.fromNodeId, allow: true }); }
-                if (seg.toNodeId   != null) { nodeIdsSeen++; sdk.DataModel.Nodes.allowNodeTurns({ nodeId: seg.toNodeId,   allow: true }); }
+            console.log(`${scriptName} Connecting ${connectionsToMake.length} carriageway pair(s) via Segments.connectSegments`);
+            for (const conn of connectionsToMake) {
+                const nodeId = await sdk.DataModel.Segments.connectSegments({
+                    segmentIds: conn.segmentIds,
+                    point: conn.point
+                });
+                conn.nodeId = nodeId;
+                if (nodeId != null) connectedNodeIds.push(nodeId);
             }
-            // A freshly split, unsaved segment reported no usable from/to node ids on a real
-            // run. In that case there is nothing here to enable turns on, and the run would
-            // otherwise look like it had done so — which is why the README asks you to verify
-            // turn restrictions at the new junctions.
-            if (nodeIdsSeen === 0) {
-                console.warn(`${scriptName} allowNodeTurns: none of the ${leftSegIds.length + rightSegIds.length} produced segments exposed from/to node ids — turns were NOT touched`);
-            } else {
-                console.log(`${scriptName} allowNodeTurns: ${nodeIdsSeen} node id(s) across ${leftSegIds.length + rightSegIds.length} produced segments`);
+
+            // Confirm each connectSegments call attached both intended segments at the expected point.
+            await verifyConnectedNodes(connectionsToMake);
+        }
+
+        // ── Phase 3: allow turns at all unique editable nodes of produced segments ──
+        const targetNodeIds = new Set(connectedNodeIds);
+        const producedSegIds = [...leftSegIds, ...rightSegIds];
+        const producedSegs = await Promise.all(
+            producedSegIds.map((segId) => sdk.DataModel.Segments.getById({ segmentId: segId }))
+        );
+        for (let k = 0; k < producedSegIds.length; k++) {
+            const seg = producedSegs[k];
+            if (!seg) {
+                console.log(`${scriptName} allowNodeTurns: SDK segment missing for seg`, producedSegIds[k]);
+                continue;
             }
+            if (seg.fromNodeId != null) targetNodeIds.add(seg.fromNodeId);
+            if (seg.toNodeId   != null) targetNodeIds.add(seg.toNodeId);
+        }
+
+        if (targetNodeIds.size === 0) {
+            console.warn(`${scriptName} allowNodeTurns: none of the ${producedSegIds.length} produced segments exposed from/to node ids — turns were NOT touched`);
         } else {
-            // Single segment — pure SDK turn-allowance.
-            for (const segId of [...leftSegIds, ...rightSegIds]) {
-                const seg = sdk.DataModel.Segments.getById({ segmentId: segId });
-                if (!seg) continue;
-                if (seg.fromNodeId !== null) sdk.DataModel.Nodes.allowNodeTurns({ nodeId: seg.fromNodeId, allow: true });
-                if (seg.toNodeId   !== null) sdk.DataModel.Nodes.allowNodeTurns({ nodeId: seg.toNodeId,   allow: true });
+            let allowedCount = 0;
+            let skippedCount = 0;
+            for (const nodeId of targetNodeIds) {
+                try {
+                    if (!(await sdk.DataModel.Nodes.canEditTurns({ nodeId }))) {
+                        skippedCount++;
+                        console.log(`${scriptName} allowNodeTurns: skipping node ${nodeId} (no turn-edit permission)`);
+                        continue;
+                    }
+                    await sdk.DataModel.Nodes.allowNodeTurns({ nodeId, allow: true });
+                    allowedCount++;
+                } catch (turnEx) {
+                    skippedCount++;
+                    console.warn(`${scriptName} allowNodeTurns failed for node ${nodeId}:`, turnEx);
+                }
             }
+            console.log(`${scriptName} allowNodeTurns: enabled on ${allowedCount} node(s), skipped ${skippedCount} across ${producedSegIds.length} produced segments`);
         }
 
         return { leftSegIds, rightSegIds };
@@ -826,9 +813,19 @@ Migrated to WME SDK by kid4rm90s
     // ═══════════════════════════════════════════════════════════════════════
 
     // ─── onMakeParallelClick: entry point — draw a guide line ────────────
-    function onMakeParallelClick() {
-        const selection = sdk.Editing.getSelection();
+    async function onMakeParallelClick() {
+        if (isRunning) return;
+
+        const [selection, drawingInProgress, editingAllowed] = await Promise.all([
+            sdk.Editing.getSelection(),
+            sdk.Editing.isDrawingInProgress(),
+            sdk.Editing.isEditingAllowed()
+        ]);
         if (!selection || selection.objectType !== 'segment' || selection.ids.length < 2) return;
+        if (!editingAllowed) {
+            WazeToastr.Alerts.error(scriptName, language.strEditingNotAllowed);
+            return;
+        }
 
         const distance = parseFloat(document.getElementById('segmentsDistance').value);
         if (!Number.isFinite(distance) || distance <= 0 || distance > MAX_PARALLEL_GAP_M) {
@@ -836,7 +833,7 @@ Migrated to WME SDK by kid4rm90s
             return;
         }
 
-        if (sdk.Editing.isDrawingInProgress()) {
+        if (drawingInProgress) {
             WazeToastr.Alerts.error(scriptName, language.strDrawingInProgress);
             return;
         }
@@ -846,16 +843,17 @@ Migrated to WME SDK by kid4rm90s
         // Show brief guidance toastr before drawing
         WazeToastr.Alerts.info(scriptName, language.strMakeParallelGuide, false, false, 3000);
 
-        sdk.Map.drawLine()
-            .then((line) => onDrawLineFinished(line, segmentIds, distance))
-            .catch((ex) => {
-                if (ex instanceof sdk.Errors.InvalidStateError) {
-                    // User cancelled drawing — ignore silently
-                    console.log(`${scriptName} Make parallel drawing cancelled`);
-                } else {
-                    console.error(`${scriptName} Make parallel error:`, ex);
-                }
-            });
+        try {
+            const line = await sdk.Map.drawLine();
+            onDrawLineFinished(line, segmentIds, distance);
+        } catch (ex) {
+            if (ex instanceof sdk.Errors.InvalidStateError) {
+                // User cancelled drawing — ignore silently
+                console.log(`${scriptName} Make parallel drawing cancelled`);
+            } else {
+                console.error(`${scriptName} Make parallel error:`, ex);
+            }
+        }
     }
 
     // ─── onDrawLineFinished: handle the drawn guide line ────────────────
@@ -872,15 +870,9 @@ Migrated to WME SDK by kid4rm90s
         );
     }
 
-    // ─── applyMakeParallel: validated wrapper, runs as one transaction ────
-    // Every SDK mutation (moveNode / updateSegment / updateTurn) creates its own
-    // undo entry, so a failure half-way through would leave a partially reshaped
-    // junction and the user would need one undo per mutation to clean it up. The
-    // reshape therefore runs inside a single transaction: success commits it as
-    // ONE undo entry, while any throw (or a validation abort returning false)
-    // discards the whole run. The delta-based rollback is kept only for the
-    // no-transaction-support fallback — after a cancel it is a no-op.
-    function applyMakeParallel(line, segmentIds, distance) {
+    // ─── applyMakeParallel: validated async wrapper with undo rollback ────
+    async function applyMakeParallel(line, segmentIds, distance) {
+        if (isRunning) return;
         if (!Number.isFinite(distance) || distance <= 0 || distance > MAX_PARALLEL_GAP_M) {
             WazeToastr.Alerts.error(scriptName, language.strMakeParallelBadDistance);
             return;
@@ -889,26 +881,34 @@ Migrated to WME SDK by kid4rm90s
             WazeToastr.Alerts.error(scriptName, language.strMakeParallelFailed);
             return;
         }
+        if (!(await sdk.Editing.isEditingAllowed())) {
+            WazeToastr.Alerts.error(scriptName, language.strEditingNotAllowed);
+            return;
+        }
 
-        const unsavedBefore = sdk.Editing.getUnsavedChangesCount();
+        isRunning = true;
+        setActionButtonsDisabled(true);
+
         try {
-            const applied = withTransaction(
-                'Make segments parallel',
-                () => applyMakeParallelCore(line, segmentIds, distance)
-            );
-            // false = a pre-mutation validation path aborted; core already showed
-            // the reason and the transaction was discarded.
-            if (applied === false) return;
+            const unsavedBefore = await sdk.Editing.getUnsavedChangesCount();
+            try {
+                const applied = await applyMakeParallelCore(line, segmentIds, distance);
+                // false = a pre-mutation validation path aborted; core already showed the reason.
+                if (applied === false) return;
 
-            const msg = language.strMakeParallelSuccess
-                .replace('{count}', segmentIds.length)
-                .replace('{plural}', segmentIds.length > 1 ? 's' : '')
-                .replace('{distance}', distance);
-            WazeToastr.Alerts.success(scriptName, msg);
-        } catch (ex) {
-            console.error(`${scriptName} applyMakeParallel failed — rolling back:`, ex);
-            rollbackToUnsavedCount(unsavedBefore);
-            WazeToastr.Alerts.error(scriptName, language.strMakeParallelFailed);
+                const msg = language.strMakeParallelSuccess
+                    .replace('{count}', segmentIds.length)
+                    .replace('{plural}', segmentIds.length > 1 ? 's' : '')
+                    .replace('{distance}', distance);
+                WazeToastr.Alerts.success(scriptName, msg);
+            } catch (ex) {
+                console.error(`${scriptName} applyMakeParallel failed — rolling back:`, ex);
+                await rollbackToUnsavedCount(unsavedBefore);
+                WazeToastr.Alerts.error(scriptName, language.strMakeParallelFailed);
+            }
+        } finally {
+            isRunning = false;
+            setActionButtonsDisabled(false);
         }
     }
 
@@ -936,21 +936,23 @@ Migrated to WME SDK by kid4rm90s
     //   9. Snapshot the full turn state at every affected node.
     //  10. Move all nodes, then update all segment geometries.
     //  11. Re-apply the snapshotted turn state.
-    function applyMakeParallelCore(line, segmentIds, distance) {
+    async function applyMakeParallelCore(line, segmentIds, distance) {
         const halfD = distance / 2;
         log(`========== ${scriptName} applyMakeParallel START ==========`);
         log(`${scriptName} Params: segmentIds=${JSON.stringify(segmentIds)}, distance=${distance}, halfD=${halfD}`);
         log(`${scriptName} Guide line coords: ${line.coordinates.length}`);
 
-        // Read-only segment cache for the pre-mutation phase — replaces the
-        // repeated getById calls (and the O(n²) scan in chain detection).
-        // Cached objects may go stale once mutations run, so anything read
-        // AFTER the mutation phase calls getById directly.
+        // Read-only segment cache prefetched once via Promise.all for the pre-mutation
+        // phase — keeps getSeg(id) synchronous across Steps 1–8. Cached objects may go
+        // stale once mutations run, so anything read AFTER Step 10 calls getById directly.
         const segCache = new Map();
-        const getSeg = (id) => {
-            if (!segCache.has(id)) segCache.set(id, sdk.DataModel.Segments.getById({ segmentId: id }));
-            return segCache.get(id);
-        };
+        const loadedSegments = await Promise.all(
+            segmentIds.map((id) => sdk.DataModel.Segments.getById({ segmentId: id }))
+        );
+        for (let idx = 0; idx < segmentIds.length; idx++) {
+            segCache.set(segmentIds[idx], loadedSegments[idx]);
+        }
+        const getSeg = (id) => segCache.get(id);
         // ── Node connectivity map ──────────────────────────────────────────
         const nodeSegments = new Map(); // nodeId → Set<segId>
         for (const segId of segmentIds) {
@@ -1026,7 +1028,7 @@ Migrated to WME SDK by kid4rm90s
         log(`${scriptName} Validation PASSED`);
 
         // Detect traffic side for log context
-        detectTrafficSide(segmentIds[0]);
+        await detectTrafficSide(segmentIds[0]);
 
         // ── Step 1: Determine which geometric side each segment is on ──────
         log(`${scriptName} Step 1: determining segment sides...`);
@@ -1292,8 +1294,13 @@ Migrated to WME SDK by kid4rm90s
         // deliberate (a bend beats a gap) but it does mean a shared node is not
         // truly "between" both offsets.
         log(`${scriptName} Step 7: setting ${neutralNodeIds.size} cross-side shared node(s) on guide line...`);
-        for (const nodeId of neutralNodeIds) {
-            const node = sdk.DataModel.Nodes.getById({ nodeId });
+        const neutralList = [...neutralNodeIds];
+        const neutralNodes = await Promise.all(
+            neutralList.map((nodeId) => sdk.DataModel.Nodes.getById({ nodeId }))
+        );
+        for (let idx = 0; idx < neutralList.length; idx++) {
+            const nodeId = neutralList[idx];
+            const node = neutralNodes[idx];
             if (!node) continue;
             const nearest = turf.nearestPointOnLine(guideLine, turf.point(node.geometry.coordinates));
             nodeNewPositions.set(nodeId, nearest.geometry.coordinates);
@@ -1347,8 +1354,8 @@ Migrated to WME SDK by kid4rm90s
         for (const nodeId of nodeNewPositions.keys()) {
             let turns;
             try {
-                if (!sdk.DataModel.Turns.canEditTurnsThroughNode({ nodeId })) continue;
-                turns = sdk.DataModel.Turns.getTurnsThroughNode({ nodeId });
+                if (!(await sdk.DataModel.Turns.canEditTurnsThroughNode({ nodeId }))) continue;
+                turns = await sdk.DataModel.Turns.getTurnsThroughNode({ nodeId });
             } catch (ex) {
                 console.error(`${scriptName}   turn snapshot failed for node ${nodeId}:`, ex);
                 continue;
@@ -1360,7 +1367,7 @@ Migrated to WME SDK by kid4rm90s
         log(`${scriptName} Step 10: moving ${nodeNewPositions.size} unique nodes...`);
         for (const [nodeId, newPos] of nodeNewPositions) {
             log(`${scriptName}   moveNode id=${nodeId} → [${newPos[0].toFixed(6)},${newPos[1].toFixed(6)}]`);
-            sdk.DataModel.Nodes.moveNode({
+            await sdk.DataModel.Nodes.moveNode({
                 id: nodeId,
                 geometry: { type: 'Point', coordinates: newPos }
             });
@@ -1369,7 +1376,7 @@ Migrated to WME SDK by kid4rm90s
         log(`${scriptName} Step 10: updating ${segmentNewGeometries.size} segment geometries (offset-sliced, follows guide line shape)...`);
         for (const [segId, coords] of segmentNewGeometries) {
             if (coords.length >= 2) {
-                sdk.DataModel.Segments.updateSegment({
+                await sdk.DataModel.Segments.updateSegment({
                     segmentId: segId,
                     geometry: { type: 'LineString', coordinates: coords }
                 });
@@ -1384,7 +1391,7 @@ Migrated to WME SDK by kid4rm90s
         for (const [nodeId, stateBefore] of turnStateBefore) {
             let turnsNow;
             try {
-                turnsNow = sdk.DataModel.Turns.getTurnsThroughNode({ nodeId });
+                turnsNow = await sdk.DataModel.Turns.getTurnsThroughNode({ nodeId });
             } catch (ex) {
                 console.error(`${scriptName}   turn restore failed for node ${nodeId}:`, ex);
                 continue;
@@ -1401,7 +1408,7 @@ Migrated to WME SDK by kid4rm90s
                 const want = stateBefore.get(key);
                 if (turn.isAllowed === want) continue;
                 try {
-                    sdk.DataModel.Turns.updateTurn({ turnId: turn.id, isAllowed: want });
+                    await sdk.DataModel.Turns.updateTurn({ turnId: turn.id, isAllowed: want });
                     restored++;
                 } catch (ex) {
                     // Per-turn isolation: one rejected turn must not abandon the rest.
@@ -1421,9 +1428,12 @@ Migrated to WME SDK by kid4rm90s
 
         // ── AFTER snapshot (debug only) ────────────────────────────────────
         if (DEBUG) {
-            for (const segId of segmentIds) {
-                const seg = sdk.DataModel.Segments.getById({ segmentId: segId });
-                log(`${scriptName}   seg ${segId}: fromNode=${seg?.fromNodeId}, toNode=${seg?.toNodeId}, coords=${JSON.stringify(seg?.geometry.coordinates)}`);
+            const afterSegs = await Promise.all(
+                segmentIds.map((segId) => sdk.DataModel.Segments.getById({ segmentId: segId }))
+            );
+            for (let idx = 0; idx < segmentIds.length; idx++) {
+                const seg = afterSegs[idx];
+                log(`${scriptName}   seg ${segmentIds[idx]}: fromNode=${seg?.fromNodeId}, toNode=${seg?.toNodeId}, coords=${JSON.stringify(seg?.geometry.coordinates)}`);
             }
         }
 
@@ -1800,9 +1810,11 @@ Migrated to WME SDK by kid4rm90s
     // The shared node is located geometrically, from the current segment's ORIGINAL
     // endpoints, because the previous carriageways are freshly split and unsaved and so
     // cannot be relied on to report node ids (see junctionEndOfOriginal).
-    function parallelJunctionSnap(prevLeftId, prevRightId, currSeg, halfD) {
-        const prevLeftSdk  = sdk.DataModel.Segments.getById({ segmentId: prevLeftId });
-        const prevRightSdk = sdk.DataModel.Segments.getById({ segmentId: prevRightId });
+    async function parallelJunctionSnap(prevLeftId, prevRightId, currSeg, halfD) {
+        const [prevLeftSdk, prevRightSdk] = await Promise.all([
+            sdk.DataModel.Segments.getById({ segmentId: prevLeftId }),
+            sdk.DataModel.Segments.getById({ segmentId: prevRightId })
+        ]);
         if (!prevLeftSdk || !prevRightSdk || !currSeg) return null;
 
         const prevEnds = [];
@@ -1956,40 +1968,36 @@ Migrated to WME SDK by kid4rm90s
         }
     }
 
-    // ─── verifyAddNodes: confirm each dispatched AddNode really joined its pair ──
-    // The SDK has no node-creation call — the beta Nodes class exposes only
-    // allowNodeTurns / canEdit / canEditTurns / getAll / getById / isVirtual / moveNode —
-    // so the junction node is created through the legacy Waze/Action/AddNode action. That
-    // action can, in principle, attach to the wrong segments or to none at all, and it
-    // reports nothing. The SDK can then tell us what actually happened: getById() returns
-    // the node's geometry and connectedSegmentIds, which is the only trustworthy check
-    // that the placement worked.
-    function verifyAddNodes(wrappers) {
-        for (const wrapper of wrappers) {
-            const node = wrapper.node;
-            if (!node) {
-                console.warn(`${scriptName} AddNode check: the action produced no node`);
+    // ─── verifyConnectedNodes: confirm each connectSegments call joined its pair ──
+    // Segments.connectSegments (WME SDK v2.382+) returns the connecting nodeId directly.
+    // Verify via Nodes.getById() that both intended segments are in connectedSegmentIds
+    // and that the node geometry matches the intended coordinate within tolerance.
+    async function verifyConnectedNodes(connections) {
+        for (const conn of connections) {
+            const nodeId = conn.nodeId;
+            if (nodeId == null) {
+                console.warn(`${scriptName} connectSegments check (${conn.side}): returned no node id`);
                 continue;
             }
 
-            const nodeId = typeof node.getID === 'function' ? node.getID() : node.attributes?.id;
             let sdkNode = null;
             try {
-                sdkNode = sdk.DataModel.Nodes.getById({ nodeId });
+                sdkNode = await sdk.DataModel.Nodes.getById({ nodeId });
             } catch (ex) {
-                console.warn(`${scriptName} AddNode check: node ${nodeId} lookup threw:`, ex);
+                console.warn(`${scriptName} connectSegments check: node ${nodeId} lookup threw:`, ex);
                 continue;
             }
             if (!sdkNode) {
-                console.warn(`${scriptName} AddNode check: node ${nodeId} is missing from the SDK model`);
+                console.warn(`${scriptName} connectSegments check: node ${nodeId} is missing from the SDK model`);
                 continue;
             }
 
             const connected = Array.isArray(sdkNode.connectedSegmentIds) ? sdkNode.connectedSegmentIds : [];
-            const intended = wrapper.intendedSegmentIds ?? [];
+            const intended = conn.segmentIds ?? [];
             const missing = intended.filter((segId) => !connected.includes(segId));
-            const drift = wrapper.intendedPoint
-                ? distanceMetres(wrapper.intendedPoint, sdkNode.geometry.coordinates)
+            const intendedCoords = conn.point?.coordinates ?? null;
+            const drift = intendedCoords
+                ? distanceMetres(intendedCoords, sdkNode.geometry.coordinates)
                 : null;
 
             // NOTE: Nodes.isVirtual() is reported only for context. In WME a node joining
@@ -1997,10 +2005,10 @@ Migrated to WME SDK by kid4rm90s
             // here is expected and is not a failure.
             let isVirtual = null;
             try {
-                isVirtual = sdk.DataModel.Nodes.isVirtual({ nodeId });
+                isVirtual = await sdk.DataModel.Nodes.isVirtual({ nodeId });
             } catch (ex) { /* reported as null */ }
 
-            const detail = `${scriptName} AddNode check: node ${nodeId} connected=[${connected.join(', ')}]` +
+            const detail = `${scriptName} connectSegments check (${conn.side}): node ${nodeId} connected=[${connected.join(', ')}]` +
                 ` (wanted both of [${intended.join(', ')}])` +
                 (drift === null ? '' : `  drift=${drift.toFixed(3)}m`) +
                 (isVirtual === null ? '' : `  isVirtual=${isVirtual}`);
@@ -2022,7 +2030,7 @@ Migrated to WME SDK by kid4rm90s
     // turf works in WGS84 (lon/lat). WME SDK segment.geometry is a GeoJSON LineString
     // already in WGS84.
     //
-    function createSegments(sel, displacement, connMode, junctionSnap = null) {
+    async function createSegments(sel, displacement, connMode, junctionSnap = null) {
         console.log(`${scriptName} createSegments: segId=`, sel.id, 'displacement=', displacement, 'connMode=', connMode, 'junctionSnap=', junctionSnap);
         // SDK: segment.geometry is already a GeoJSON LineString { type:'LineString', coordinates:[[lon,lat],...] }
         const geomCoords = sel.geometry.coordinates;
@@ -2112,7 +2120,7 @@ Migrated to WME SDK by kid4rm90s
 
         // Split the original segment at midpoint using SDK
         console.log(`${scriptName} createSegments: calling SplitSegment, leftPoints=`, leftPoints.length, 'rightPoints=', rightPoints.length);
-        const splitIds = SplitSegment(sel);
+        const splitIds = await SplitSegment(sel);
         if (!splitIds) return null;
 
         // Reverse both so they flow A→B
@@ -2128,12 +2136,12 @@ Migrated to WME SDK by kid4rm90s
 
         // Adjust endpoints to match previous iteration's cached connector coords.
         // junctionIndex() is the same rule executeSplitMutations() reads back with, so
-        // the AddNode point is exactly the coordinate written here.
+        // the connectSegments point is exactly the coordinate written here.
         //
         // junctionSnap (interior multi-segment junctions) wins when present: it is the
         // intersection of the two offset lines, the only point that keeps BOTH carriageways
-        // parallel. It is null for a straight-through junction, where the two lines are
-        // collinear and the cached connector coordinate is already exact.
+        // parallel. It is null for a straight-through junction where the foot check declined,
+        // in which case the cached connector coordinate is used.
         const cacheReady = last_coord_left_first !== null && last_coord_left_last !== null &&
             last_coord_right_first !== null && last_coord_right_last !== null;
         if (junctionSnap?.left || junctionSnap?.right || cacheReady) {
@@ -2159,19 +2167,21 @@ Migrated to WME SDK by kid4rm90s
         const rightSegId = splitIds[1];
 
         console.log(`${scriptName} createSegments: updateSegment geometry left=`, leftSegId, 'right=', rightSegId);
-        // SDK: updateSegment with new geometry — replaces UpdateSegmentGeometry action
-        sdk.DataModel.Segments.updateSegment({ segmentId: leftSegId,  geometry: newGeomLeft });
-        sdk.DataModel.Segments.updateSegment({ segmentId: rightSegId, geometry: newGeomRight });
+        // SDK: updateSegment with new geometry — sequential awaits preserve ActionManager order
+        await sdk.DataModel.Segments.updateSegment({ segmentId: leftSegId,  geometry: newGeomLeft });
+        await sdk.DataModel.Segments.updateSegment({ segmentId: rightSegId, geometry: newGeomRight });
 
         // Set direction: one-way A→B for both segments
         // SDK SegmentDirection values: 'A_TO_B' | 'B_TO_A' | 'TWO_WAY'
-        const leftSeg  = sdk.DataModel.Segments.getById({ segmentId: leftSegId });
-        const rightSeg = sdk.DataModel.Segments.getById({ segmentId: rightSegId });
+        const [leftSeg, rightSeg] = await Promise.all([
+            sdk.DataModel.Segments.getById({ segmentId: leftSegId }),
+            sdk.DataModel.Segments.getById({ segmentId: rightSegId })
+        ]);
 
         if (connMode === "AA" || connMode === "BB") {
             // Swap speed limits when direction is flipped
             if (leftSeg) {
-                sdk.DataModel.Segments.updateSegment({
+                await sdk.DataModel.Segments.updateSegment({
                     segmentId: leftSegId,
                     direction: 'A_TO_B',
                     fwdSpeedLimit: leftSeg.revSpeedLimit,
@@ -2179,7 +2189,7 @@ Migrated to WME SDK by kid4rm90s
                 });
             }
             if (rightSeg) {
-                sdk.DataModel.Segments.updateSegment({
+                await sdk.DataModel.Segments.updateSegment({
                     segmentId: rightSegId,
                     direction: 'A_TO_B',
                     fwdSpeedLimit: rightSeg.revSpeedLimit,
@@ -2187,8 +2197,8 @@ Migrated to WME SDK by kid4rm90s
                 });
             }
         } else {
-            sdk.DataModel.Segments.updateSegment({ segmentId: leftSegId,  direction: 'A_TO_B' });
-            sdk.DataModel.Segments.updateSegment({ segmentId: rightSegId, direction: 'A_TO_B' });
+            await sdk.DataModel.Segments.updateSegment({ segmentId: leftSegId,  direction: 'A_TO_B' });
+            await sdk.DataModel.Segments.updateSegment({ segmentId: rightSegId, direction: 'A_TO_B' });
         }
 
         console.log(`${scriptName} createSegments done — returning`, splitIds);
@@ -2197,9 +2207,9 @@ Migrated to WME SDK by kid4rm90s
     // Replaces legacy Waze/Action/SplitSegments require() pattern.
     // SDK: DataModel.Segments.splitSegment({ segmentId, splitPoint: GeoJSON Point })
     //
-    function SplitSegment(seg) {
+    async function SplitSegment(seg) {
         console.log(`${scriptName} SplitSegment: segId=`, seg.id, 'coords=', seg.geometry.coordinates.length);
-        if (!sdk.DataModel.Segments.hasPermissions({ segmentId: seg.id })) {
+        if (!(await sdk.DataModel.Segments.hasPermissions({ segmentId: seg.id }))) {
             console.log(`${scriptName} SplitSegment: no permissions for segment`, seg.id);
             return undefined;
         }
@@ -2216,7 +2226,7 @@ Migrated to WME SDK by kid4rm90s
             ];
             workCoords = [workCoords[0], mid, workCoords[1]];
             // Update geometry first so split point is valid
-            sdk.DataModel.Segments.updateSegment({
+            await sdk.DataModel.Segments.updateSegment({
                 segmentId: seg.id,
                 geometry: { type: 'LineString', coordinates: workCoords }
             });
@@ -2226,7 +2236,7 @@ Migrated to WME SDK by kid4rm90s
         const midIdx = Math.ceil(workCoords.length / 2 - 1);
         const splitPoint = { type: 'Point', coordinates: workCoords[midIdx] };
 
-        const [id1, id2] = sdk.DataModel.Segments.splitSegment({ segmentId: seg.id, splitPoint });
+        const [id1, id2] = await sdk.DataModel.Segments.splitSegment({ segmentId: seg.id, splitPoint });
         return [id1, id2];
     }
 
@@ -2283,6 +2293,26 @@ Migrated to WME SDK by kid4rm90s
 })();
 
 /* Changelog 
+2026.12.01.01 - Migrated to official WME SDK async mode (`mode: 'async'`, v2.371+) and native
+                 `Segments.connectSegments` (v2.382+):
+                 - ASYNC SDK: `getWmeSdk({ mode: 'async', ... })` (`AsyncWmeSDK`); all `DataModel`,
+                   `Editing`, `Map`, and `State` calls now resolve via `await` / `Promise.all`, while
+                   mutations execute sequentially to preserve ActionManager ordering.
+                 - BOOTSTRAP: added `await sdk.State.isReady()` check alongside `Events.once('wme-ready')`
+                   so late userscript injection no longer stalls waiting for `wme-ready`.
+                 - DROPPED `wme-sdk-plus`: removed `@require`, `initWmeSdkPlus`, and `withTransaction`
+                   (unsupported in async mode). Unified `rollbackToUnsavedCount()` across both Split
+                   and Make It Parallel failure paths.
+                 - PURE SDK JUNCTIONS: replaced legacy `require('Waze/Action/AddNode')`,
+                   `W.model.segments.getObjectById`, and `W.model.actionManager.add` with
+                   `sdk.DataModel.Segments.connectSegments({ segmentIds, point })` +
+                   `verifyConnectedNodes()`. Ensured `pullCarriagewayEnd()` aligns both facing
+                   endpoints to exact coordinate equality so `connectSegments` never rejects on
+                   sub-millimetre float differences.
+                 - BETA SDK HARDENING: added `Editing.isEditingAllowed()` upfront checks, an
+                   `isRunning` re-entrancy lock across async boundaries, `Nodes.canEditTurns()`
+                   permission checks before `allowNodeTurns()`, single-call `Segments.getAddress()`
+                   traffic-side detection, and `seg.isDrivable` + `[9, 15]` road-type filtering.
 2026.09.25.10 - Split: a STRAIGHT junction now gets the shared point's perpendicular foot:
                  - REPORT: "where the connected segment is straight ... the added addnode is not
                    parallel/perpendicular to the old shared point". Bends were fine; only the
