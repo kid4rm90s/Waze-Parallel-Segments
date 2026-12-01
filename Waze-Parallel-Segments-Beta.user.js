@@ -1034,7 +1034,7 @@ Migrated to WME SDK by kid4rm90s
             sidebarTabPane = tabPane;
 
             const isBeta = /beta/i.test(scriptName);
-            tabLabel.textContent = isBeta ? 'PS🅱️' : 'PS';
+            tabLabel.textContent = isBeta ? 'PS🅱️' : 'PS🛣️';
             tabLabel.title = `${scriptName} v${scriptVersion}`;
 
             injectSidebarStyles();
