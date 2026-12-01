@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Waze Parallel Segments Beta
-// @version      2026.12.01.01
+// @version      2026.12.01.02
 // @description  Splits two-way segments into parallel one-way carriageways, and adjusts existing one-way segments to be parallel to a user-drawn guide line. Supports both left-hand and right-hand traffic countries.
 // @author       kid4rm90s & copilot (original author J0N4S13)
 // @include 	 /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor.*$/
@@ -12,6 +12,7 @@
 // @grant        GM_setClipboard
 // @grant        unsafeWindow
 // @require 	 https://greasyfork.org/scripts/560385/code/WazeToastr.js
+// @require      https://update.greasyfork.org/scripts/597539/WME%20Key%20Codes.js
 // @require      https://cdn.jsdelivr.net/npm/@turf/turf@7/turf.min.js
 // @namespace    https://greasyfork.org/users/1087400
 /* 
@@ -22,19 +23,22 @@ Migrated to WME SDK by kid4rm90s
 // @updateURL https://raw.githubusercontent.com/kid4rm90s/Waze-Parallel-Segments/Beta/Waze-Parallel-Segments-Beta.user.js
 
 // ==/UserScript== 
+/* global WazeToastr, turf, WMEKeyCodes */
 /**To Do */
 // Select segment at one side and another same segment at the other side and it will select all the segments in between.
 (function () {
     'use strict';
 
     // ─── Script metadata ────────────────────────────────────────────────────────
-    const updateMessage = `<strong>Whats new?</strong>.<br>` +
-        `Migrated to official WME SDK async mode and native <code>Segments.connectSegments</code> (100% pure WME SDK — no legacy actions or external SDK wrappers).<br><br>` +
+    const updateMessage = `<strong>What's new?</strong><br>` +
+        `• Added the <strong>PS🅱️</strong> Scripts sidebar tab displaying script name, version, two-way synced parallel distance selector, quick usage guide, and smart keyboard shortcut.<br>` +
+        `• Added a smart keyboard shortcut (runs <em>Split</em> or <em>Make it parallel</em> based on selection) with both inline click-to-record and native WME Keyboard Shortcuts sync.<br><br>` +
         `<em>Enjoy Mapping!</em>`;
     const scriptName = GM_info.script.name;
     const scriptVersion = GM_info.script.version;
     const downloadUrl = 'https://raw.githubusercontent.com/kid4rm90s/Waze-Parallel-Segments/Beta/Waze-Parallel-Segments-Beta.user.js';
     const forumURL = 'https://github.com/kid4rm90s/Waze-Parallel-Segments/issues';
+    const scriptPageUrl = 'https://greasyfork.org/en/scripts/491466-waze-parallel-segments';
 
     // ─── Road type filtering ────────────────────────────────────────────────────
     // Non-road / pedestrian / ferry types excluded from split and make-parallel:
@@ -74,6 +78,14 @@ Migrated to WME SDK by kid4rm90s
     // silently drags the segment to meet the new node, so this is measured, not assumed.
     const ADD_NODE_TOLERANCE_M = 0.05;
 
+    // ─── Shared distance, UI state & shortcut persistence ───────────────────────
+    const DISTANCE_STORAGE_KEY = 'metersSplitSegment';
+    const DEFAULT_DISTANCE_M = 5;
+    const DISTANCE_OPTIONS = [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 19, 21, 23, 25, 27, 30, 32, 35, 37, 40, 42, 45];
+    const UI_STATE_STORAGE_KEY = 'wme_parallel_segments_ui_v1';
+    const SHORTCUT_STORAGE_KEY = 'wme_parallel_segments_shortcut_v1';
+    const SMART_SHORTCUT_ID = 'wme-parallel-segments-smart-action';
+
     const language = {
         btnSplit: "Split the segments",
         btnMakeParallel: "Make it parallel",
@@ -89,7 +101,14 @@ Migrated to WME SDK by kid4rm90s
         strSplitFailed: "Could not split the segments — the changes were rolled back. See the console for details.",
         strDrawingInProgress: "A drawing is already in progress — finish or cancel it first.",
         strEditingNotAllowed: "Editing is currently disabled in WME — unlock/zoom in or exit read-only mode first.",
-        strWouldCollapse: "That distance collapses at least one selected segment to a point — nothing was changed. Try a smaller gap."
+        strWouldCollapse: "That distance collapses at least one selected segment to a point — nothing was changed. Try a smaller gap.",
+        strShortcutDesc: "Split two-way segment(s) or Make one-way segments parallel",
+        strShortcutNoSelection: "Select 1+ two-way segment(s) to split, or 2+ one-way segments to make parallel.",
+        strShortcutIneligible: "Selection is not eligible: Split needs drivable two-way segment(s) with equal lanes; Make Parallel needs 2+ drivable one-way segments.",
+        strShortcutConflict: "Shortcut \"{keys}\" is already in use by WME or another script.",
+        strShortcutUnassigned: "Click to set",
+        strShortcutBadgeNone: "None",
+        strShortcutRecording: "Press keys… (Esc)"
     };
 
     // ─── State tracking across multi-segment splits ──────────────────────────
@@ -206,10 +225,988 @@ Migrated to WME SDK by kid4rm90s
     async function init() {
         // Best-effort early detection — no segment yet, falls back to getTopCountry().
         await detectTrafficSide(null);
-        // Register for selection change events (Events.on stays synchronous in async mode)
+        // Register smart shortcut & Scripts sidebar tab
+        await initShortcut();
+        await initSidebarTab();
+        // Register for selection & sidebar/settings events (Events.on stays synchronous in async mode)
         sdk.Events.on({ eventName: 'wme-selection-changed', eventHandler: onSelectionChanged });
+        sdk.Events.on({
+            eventName: 'wme-sidebar-tab-opened',
+            eventHandler: () => {
+                syncDistanceUi();
+                syncShortcutFromSdk();
+            }
+        });
+        sdk.Events.on({
+            eventName: 'wme-user-settings-changed',
+            eventHandler: () => { syncShortcutFromSdk(); }
+        });
         // Run once on startup in case something is already selected
         onSelectionChanged();
+    }
+
+    // ─── Shared distance state & two-way UI sync ─────────────────────────────
+    let isSyncingDistance = false;
+
+    function getSelectedDistance() {
+        const saved = localStorage.getItem(DISTANCE_STORAGE_KEY);
+        if (saved !== null) {
+            const parsedSaved = parseFloat(saved);
+            if (Number.isFinite(parsedSaved) && parsedSaved > 0 && parsedSaved <= MAX_PARALLEL_GAP_M) {
+                return parsedSaved;
+            }
+        }
+        const segSelect = document.getElementById('segmentsDistance');
+        if (segSelect && segSelect.value) {
+            const parsedDom = parseFloat(segSelect.value);
+            if (Number.isFinite(parsedDom) && parsedDom > 0 && parsedDom <= MAX_PARALLEL_GAP_M) {
+                return parsedDom;
+            }
+        }
+        return DEFAULT_DISTANCE_M;
+    }
+
+    function syncDistanceUi(targetVal) {
+        if (isSyncingDistance) return;
+        isSyncingDistance = true;
+        try {
+            const dist = targetVal ?? getSelectedDistance();
+            const distStr = String(dist);
+
+            const segSelect = document.getElementById('segmentsDistance');
+            if (segSelect) {
+                if (segSelect.getAttribute('value') !== distStr) segSelect.setAttribute('value', distStr);
+                if (segSelect.value !== distStr) segSelect.value = distStr;
+            }
+
+            const sidebarSelect = document.getElementById('wme-ps-distance-select');
+            if (sidebarSelect && sidebarSelect.value !== distStr) {
+                sidebarSelect.value = distStr;
+            }
+
+            const sidebarBadge = document.getElementById('wme-ps-distance-badge');
+            if (sidebarBadge) {
+                sidebarBadge.textContent = `${dist} ${language.strMeters}`;
+            }
+        } finally {
+            isSyncingDistance = false;
+        }
+    }
+
+    function setSelectedDistance(rawVal) {
+        const parsed = parseFloat(rawVal);
+        if (!Number.isFinite(parsed) || parsed <= 0 || parsed > MAX_PARALLEL_GAP_M) return;
+        localStorage.setItem(DISTANCE_STORAGE_KEY, String(parsed));
+        syncDistanceUi(parsed);
+    }
+
+    // ─── Shared segment eligibility evaluation ───────────────────────────────
+    function evaluateSegmentSelection(segments) {
+        if (!Array.isArray(segments) || segments.length === 0) {
+            return { canSplit: false, canMakeParallel: false };
+        }
+        let hasValid = false;
+        let canSplit = true;
+        let canMakeParallel = segments.length >= 2;
+
+        for (const seg of segments) {
+            if (!seg) {
+                canSplit = false;
+                canMakeParallel = false;
+                continue;
+            }
+            hasValid = true;
+            if (!isEligibleSegment(seg)) {
+                canSplit = false;
+                canMakeParallel = false;
+                continue;
+            }
+            const fwdLanes = seg.fromLanesInfo?.numberOfLanes ?? 0;
+            const revLanes = seg.toLanesInfo?.numberOfLanes ?? 0;
+            if (fwdLanes !== revLanes || !seg.isTwoWay) {
+                canSplit = false;
+            }
+            if (seg.isTwoWay) {
+                canMakeParallel = false;
+            }
+        }
+
+        if (!hasValid) return { canSplit: false, canMakeParallel: false };
+        return { canSplit, canMakeParallel };
+    }
+
+    // ─── Smart keyboard shortcut (via WMEKeyCodes + WME SDK Shortcuts) ───────
+    let isRecordingShortcut = false;
+    let activeRecordCleanup = null;
+    let sidebarTabPane = null;
+    let shortcutSyncTimer = null;
+    let conflictBlockedShortcut = false;
+
+    function getKC() {
+        const win = unsafeWindow || window;
+        return win.WMEKeyCodes || (typeof WMEKeyCodes !== 'undefined' ? WMEKeyCodes : null);
+    }
+
+    const MODIFIER_ONLY_KEYCODES = new Set([16, 17, 18, 91, 92, 93]);
+
+    function formatShortcutDisplay(value) {
+        const KC = getKC();
+        if (!KC) return null;
+        const record = KC.normalize(value);
+        if (!record.raw) return null;
+
+        const parsed = KC.parseRaw(record.raw);
+        if (!parsed) return record.combo;
+
+        const pieces = [];
+        if (parsed.mod & KC.MODIFIER.CTRL) pieces.push('Ctrl');
+        if (parsed.mod & KC.MODIFIER.ALT) pieces.push('Alt');
+        if (parsed.mod & KC.MODIFIER.SHIFT) pieces.push('Shift');
+        if (parsed.mod & KC.MODIFIER.META) pieces.push('Meta');
+        pieces.push(KC.nameFromKeyCode(parsed.key));
+        return pieces.join(' + ');
+    }
+
+    function loadSavedShortcutRecord() {
+        const KC = getKC();
+        if (!KC) return { raw: null, combo: null, keys: null };
+        try {
+            const stored = localStorage.getItem(SHORTCUT_STORAGE_KEY);
+            if (!stored) return KC.normalize(null);
+            try {
+                return KC.normalize(JSON.parse(stored));
+            } catch (parseErr) {
+                // Backward-compatible with plain string values ("A+P", "4,80", etc.)
+                return KC.normalize(stored);
+            }
+        } catch (e) {
+            return KC.normalize(null);
+        }
+    }
+
+    function saveShortcutRecord(value) {
+        const KC = getKC();
+        if (!KC) return; // Never clobber saved records if WMEKeyCodes failed to load
+        try {
+            const record = KC.normalize(value);
+            if (record.raw) {
+                localStorage.setItem(SHORTCUT_STORAGE_KEY, JSON.stringify(record));
+            } else {
+                localStorage.removeItem(SHORTCUT_STORAGE_KEY);
+            }
+        } catch (e) {
+            console.warn(`${scriptName} could not persist shortcut:`, e);
+        }
+    }
+
+    async function getRegisteredShortcutKeys() {
+        try {
+            const all = await sdk.Shortcuts.getAllShortcuts();
+            if (!Array.isArray(all)) return null;
+            const found = all.find((s) => s.shortcutId === SMART_SHORTCUT_ID);
+            return found?.shortcutKeys || null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function updateShortcutUi(value) {
+        if (isRecordingShortcut) return;
+        const display = formatShortcutDisplay(value);
+        const recordBtn = document.getElementById('wme-ps-shortcut-record');
+        const clearBtn = document.getElementById('wme-ps-shortcut-clear');
+        const cardBadge = document.getElementById('wme-ps-shortcut-badge');
+
+        if (recordBtn) {
+            recordBtn.classList.remove('is-recording');
+            recordBtn.classList.toggle('is-unassigned', !display);
+            recordBtn.textContent = display || language.strShortcutUnassigned;
+            recordBtn.title = display
+                ? `Current shortcut: ${display} — click to record a new key combo`
+                : 'Click to record a keyboard shortcut';
+        }
+        if (clearBtn) {
+            clearBtn.disabled = !display;
+        }
+        if (cardBadge) {
+            cardBadge.textContent = display || language.strShortcutBadgeNone;
+        }
+    }
+
+    async function syncShortcutFromSdk() {
+        const KC = getKC();
+        if (!KC || !sdk?.Shortcuts || isRecordingShortcut) return;
+
+        const heldKeys = await getRegisteredShortcutKeys();
+        const heldRecord = KC.normalize(heldKeys);
+
+        // If startup registration hit a key conflict, we registered keyless to preserve the
+        // saved record in localStorage — do not clobber it until the user assigns a new key.
+        if (conflictBlockedShortcut && !heldRecord.raw) {
+            updateShortcutUi(null);
+            return;
+        }
+        if (heldRecord.raw) {
+            conflictBlockedShortcut = false;
+        }
+
+        const savedRecord = loadSavedShortcutRecord();
+        if (heldRecord.raw && savedRecord.raw && KC.equals(heldRecord, savedRecord)) {
+            updateShortcutUi(savedRecord);
+            return;
+        }
+
+        saveShortcutRecord(heldRecord);
+        updateShortcutUi(heldRecord);
+    }
+
+    async function registerRawShortcut(shortcutKeys) {
+        if (await sdk.Shortcuts.isShortcutRegistered({ shortcutId: SMART_SHORTCUT_ID })) {
+            try {
+                await sdk.Shortcuts.deleteShortcut({ shortcutId: SMART_SHORTCUT_ID });
+            } catch (e) { /* ignore if not present */ }
+        }
+        if (shortcutKeys !== null) {
+            try {
+                if (await sdk.Shortcuts.areShortcutKeysInUse({ shortcutKeys })) {
+                    return 'conflict';
+                }
+            } catch (e) { /* fall through to createShortcut */ }
+        }
+        try {
+            await sdk.Shortcuts.createShortcut({
+                shortcutId: SMART_SHORTCUT_ID,
+                description: language.strShortcutDesc,
+                shortcutKeys,
+                callback: onSmartShortcutTriggered
+            });
+            return 'ok';
+        } catch (err) {
+            if (err instanceof sdk.Errors.InvalidStateError || String(err).toLowerCase().includes('already in use')) {
+                return 'conflict';
+            }
+            console.error(`${scriptName} failed to register shortcut:`, err);
+            return 'error';
+        }
+    }
+
+    async function keyWasBound(spelling) {
+        const KC = getKC();
+        const held = await getRegisteredShortcutKeys();
+        if (!held) return false;
+        return KC ? KC.equals(held, spelling) : true;
+    }
+
+    async function applyShortcutBinding(value, options = {}) {
+        const {
+            saveOnSuccess = true,
+            notifyOnConflict = true,
+            preserveSavedOnConflict = false,
+            fallbackRecord = null
+        } = options;
+
+        const KC = getKC();
+        if (!KC) {
+            console.warn(`${scriptName} WMEKeyCodes is unavailable — skipping shortcut registration`);
+            return { ok: false, reason: 'missing-kc' };
+        }
+
+        const record = KC.normalize(value);
+        if (!record.raw) {
+            conflictBlockedShortcut = false;
+            await registerRawShortcut(null);
+            if (saveOnSuccess) saveShortcutRecord(null);
+            updateShortcutUi(null);
+            return { ok: true, record };
+        }
+
+        // Leave an already-working resolvable registration untouched
+        if (await sdk.Shortcuts.isShortcutRegistered({ shortcutId: SMART_SHORTCUT_ID })) {
+            const held = await getRegisteredShortcutKeys();
+            if (held && KC.isResolvableCombo(held) && KC.equals(held, record)) {
+                conflictBlockedShortcut = false;
+                if (saveOnSuccess) saveShortcutRecord(record);
+                updateShortcutUi(record);
+                return { ok: true, record };
+            }
+        }
+
+        // Try spellings from WMEKeyCodes.comboCandidates() in order (numeric combo first when
+        // readable form carries a glyph/name like "C+↑", so createShortcut() binds a real key).
+        const candidates = KC.comboCandidates(record);
+        let sawConflict = false;
+        let boundSpelling = null;
+
+        for (const spelling of candidates) {
+            const outcome = await registerRawShortcut(spelling);
+            if (outcome === 'conflict') {
+                sawConflict = true;
+                break;
+            }
+            if (outcome === 'ok' && (await keyWasBound(spelling))) {
+                boundSpelling = spelling;
+                break;
+            }
+        }
+
+        if (boundSpelling !== null) {
+            conflictBlockedShortcut = false;
+            if (saveOnSuccess) saveShortcutRecord(record);
+            updateShortcutUi(record);
+            return { ok: true, record };
+        }
+
+        // Conflict or unbindable: preserve saved record on startup, or restore fallback on interactive edit
+        if (preserveSavedOnConflict && sawConflict) {
+            conflictBlockedShortcut = true;
+            await registerRawShortcut(null);
+            updateShortcutUi(null);
+        } else {
+            const fb = KC.normalize(fallbackRecord);
+            let restored = false;
+            if (fb.raw && !KC.equals(fb, record)) {
+                for (const fbSpelling of KC.comboCandidates(fb)) {
+                    if ((await registerRawShortcut(fbSpelling)) === 'ok' && (await keyWasBound(fbSpelling))) {
+                        restored = true;
+                        break;
+                    }
+                }
+            }
+            if (!restored) await registerRawShortcut(null);
+            updateShortcutUi(restored ? fb : null);
+        }
+
+        if (sawConflict && notifyOnConflict) {
+            const readable = formatShortcutDisplay(record) || record.combo || record.raw;
+            WazeToastr.Alerts.warning(
+                scriptName,
+                language.strShortcutConflict.replace('{keys}', readable),
+                false,
+                false,
+                4000
+            );
+        }
+        return { ok: false, reason: sawConflict ? 'conflict' : 'error' };
+    }
+
+    async function initShortcut() {
+        if (!getKC()) {
+            console.warn(`${scriptName} WMEKeyCodes not loaded — shortcut registration skipped.`);
+            return;
+        }
+        const savedRecord = loadSavedShortcutRecord();
+        await applyShortcutBinding(savedRecord, {
+            saveOnSuccess: false,
+            notifyOnConflict: true,
+            preserveSavedOnConflict: true,
+            fallbackRecord: null
+        });
+    }
+
+    async function onSmartShortcutTriggered() {
+        if (isRunning) return;
+        const selection = await sdk.Editing.getSelection();
+        if (!selection || selection.objectType !== 'segment' || selection.ids.length === 0) {
+            WazeToastr.Alerts.info(scriptName, language.strShortcutNoSelection, false, false, 3000);
+            return;
+        }
+
+        const segments = await Promise.all(
+            selection.ids.map((segId) => sdk.DataModel.Segments.getById({ segmentId: segId }))
+        );
+        const { canSplit, canMakeParallel } = evaluateSegmentSelection(segments);
+
+        if (canSplit) {
+            await mainSplitSegments();
+        } else if (canMakeParallel) {
+            await onMakeParallelClick();
+        } else {
+            WazeToastr.Alerts.warning(scriptName, language.strShortcutIneligible, false, false, 3500);
+        }
+    }
+
+    function stopShortcutRecording() {
+        if (activeRecordCleanup) {
+            activeRecordCleanup();
+            activeRecordCleanup = null;
+        }
+        isRecordingShortcut = false;
+    }
+
+    async function startShortcutRecording(recordBtn) {
+        const KC = getKC();
+        if (!KC) return;
+
+        if (isRecordingShortcut) {
+            stopShortcutRecording();
+            await syncShortcutFromSdk();
+            return;
+        }
+
+        const previousRecord = KC.normalize(await getRegisteredShortcutKeys());
+        isRecordingShortcut = true;
+        recordBtn.classList.add('is-recording');
+        recordBtn.classList.remove('is-unassigned');
+        recordBtn.textContent = language.strShortcutRecording;
+
+        const onKeyDown = async (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            e.stopImmediatePropagation();
+
+            if (e.keyCode === 27 || e.key === 'Escape') {
+                stopShortcutRecording();
+                updateShortcutUi(previousRecord);
+                return;
+            }
+
+            if ((e.keyCode === 8 || e.keyCode === 46) &&
+                !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+                stopShortcutRecording();
+                await applyShortcutBinding(null, { saveOnSuccess: true, notifyOnConflict: false });
+                return;
+            }
+
+            // Modifier-only press: show live preview while waiting for main key
+            if (MODIFIER_ONLY_KEYCODES.has(e.keyCode) ||
+                e.key === 'Shift' || e.key === 'Control' || e.key === 'Alt' || e.key === 'Meta') {
+                const preview = [];
+                if (e.ctrlKey) preview.push('Ctrl');
+                if (e.altKey) preview.push('Alt');
+                if (e.shiftKey) preview.push('Shift');
+                if (e.metaKey) preview.push('Meta');
+                if (preview.length > 0) recordBtn.textContent = `${preview.join(' + ')} + …`;
+                return;
+            }
+
+            const raw = KC.fromEvent(e);
+            if (!raw) return;
+
+            stopShortcutRecording();
+            await applyShortcutBinding(raw, {
+                saveOnSuccess: true,
+                notifyOnConflict: true,
+                preserveSavedOnConflict: false,
+                fallbackRecord: previousRecord
+            });
+        };
+
+        const onOutsidePointer = (e) => {
+            if (recordBtn.contains(e.target)) return;
+            stopShortcutRecording();
+            updateShortcutUi(previousRecord);
+        };
+
+        window.addEventListener('keydown', onKeyDown, true);
+        document.addEventListener('mousedown', onOutsidePointer, true);
+        activeRecordCleanup = () => {
+            window.removeEventListener('keydown', onKeyDown, true);
+            document.removeEventListener('mousedown', onOutsidePointer, true);
+        };
+    }
+
+    // ─── Scripts Sidebar Tab (wme-ui contract) ───────────────────────────────
+    function loadUiState() {
+        try {
+            const raw = localStorage.getItem(UI_STATE_STORAGE_KEY);
+            return raw ? JSON.parse(raw) : {};
+        } catch (e) {
+            return {};
+        }
+    }
+
+    function saveUiState(state) {
+        try {
+            localStorage.setItem(UI_STATE_STORAGE_KEY, JSON.stringify(state));
+        } catch (e) { /* ignore quota errors */ }
+    }
+
+    function injectSidebarStyles() {
+        if (document.getElementById('wme-ps-sidebar-styles')) return;
+        const style = document.createElement('style');
+        style.id = 'wme-ps-sidebar-styles';
+        style.textContent = `
+            .wme-ps-panel {
+                box-sizing: border-box;
+                padding: var(--space-xs, 4px);
+                font-family: inherit;
+                font-size: 11px;
+                line-height: 1.45;
+                color: var(--content_default, #333333);
+            }
+            .wme-ps-panel *, .wme-ps-panel *::before, .wme-ps-panel *::after {
+                box-sizing: border-box;
+            }
+            .wme-ps-panel .wme-header {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 6px;
+                padding: 7px 9px;
+                margin-bottom: var(--space-s, 8px);
+                border-radius: 6px;
+                background: linear-gradient(135deg, #DC143C 0%, #7d0b22 100%);
+                color: #fff;
+            }
+            .wme-ps-panel .wme-header-title {
+                flex: 1 1 auto;
+                min-width: 0;
+                font-size: 12px;
+                font-weight: 700;
+                letter-spacing: 0.3px;
+                color: #fff;
+                text-decoration: none;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            .wme-ps-panel .wme-header-title:hover {
+                text-decoration: underline;
+            }
+            .wme-ps-panel .wme-header-version {
+                flex: none;
+                font-size: 9px;
+                font-weight: 500;
+                color: rgba(255, 255, 255, 0.9);
+            }
+            .wme-ps-panel .wme-card {
+                padding: 6px 8px;
+                margin-bottom: var(--space-s, 8px);
+                border: 1px solid var(--hairline, #dadce0);
+                border-radius: 6px;
+                background: var(--background_default, #ffffff);
+            }
+            .wme-ps-panel .wme-card-header {
+                display: flex;
+                align-items: center;
+                gap: 6px;
+                padding: 5px 7px;
+                margin-bottom: 6px;
+                border-radius: 4px;
+                background: var(--surface_default, #f8f9fa);
+                border-left: 3px solid #29B6F6;
+                cursor: pointer;
+                user-select: none;
+            }
+            .wme-ps-panel .wme-card-header:hover .wme-card-title {
+                text-decoration: underline;
+            }
+            .wme-ps-panel .wme-card-header:focus-visible {
+                outline: 2px solid var(--primary, #0073e6);
+                outline-offset: 2px;
+            }
+            .wme-ps-panel .wme-caret {
+                flex: none;
+                width: 9px;
+                text-align: center;
+                font-size: 10px;
+                line-height: 1;
+                color: #29B6F6;
+            }
+            .wme-ps-panel .wme-card-title {
+                flex: 1 1 auto;
+                min-width: 0;
+                font-size: 10px;
+                font-weight: 700;
+                letter-spacing: 0.5px;
+                text-transform: uppercase;
+                color: var(--content_p1, #202124);
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            .wme-ps-panel .wme-card-count {
+                flex: none;
+                padding: 1px 6px;
+                border-radius: 10px;
+                background: var(--surface_variant, #f0f1f3);
+                font-size: 9px;
+                font-weight: 600;
+                color: var(--content_p2, #5f6368);
+            }
+            .wme-ps-panel .wme-card-collapsed > .wme-card-header {
+                margin-bottom: 0;
+            }
+            .wme-ps-panel .wme-card-collapsed > .wme-card-body {
+                display: none;
+            }
+            .wme-ps-panel .wme-ps-field-row {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: var(--space-s, 8px);
+                margin-bottom: var(--space-xs, 4px);
+            }
+            .wme-ps-panel .wme-ps-field-label {
+                flex: 1 1 auto;
+                min-width: 0;
+                margin: 0;
+                font-size: 11px;
+                font-weight: 600;
+                color: var(--content_p1, #202124);
+            }
+            .wme-ps-panel .wme-ps-field-row > select.wme-ps-select {
+                flex: 0 0 92px;
+                height: 26px !important;
+                padding: 2px 6px !important;
+                margin: 0 !important;
+                border: 1px solid var(--hairline, #dadce0);
+                border-radius: 4px;
+                background: var(--surface_default, #f8f9fa);
+                color: var(--content_p1, #202124);
+                font-family: inherit;
+                font-size: 11px;
+                font-weight: 600;
+                cursor: pointer;
+                accent-color: var(--primary, #0073e6);
+            }
+            .wme-ps-panel .wme-ps-field-row > select.wme-ps-select:focus-visible {
+                outline: 2px solid var(--primary, #0073e6);
+                outline-offset: 1px;
+            }
+            .wme-ps-panel .wme-ps-hint {
+                margin: 4px 0 0;
+                font-size: 10px;
+                line-height: 1.35;
+                color: var(--content_p2, #5f6368);
+            }
+            .wme-ps-panel .wme-ps-shortcut-controls {
+                display: flex;
+                align-items: center;
+                gap: var(--space-xs, 4px);
+                margin-top: 4px;
+            }
+            .wme-ps-panel .wme-ps-shortcut-controls > button.wme-ps-key-btn {
+                flex: 1 1 auto;
+                min-width: 0;
+                height: 26px !important;
+                padding: 0 8px !important;
+                margin: 0 !important;
+                border: 1px solid var(--hairline, #dadce0);
+                border-radius: 4px;
+                background: var(--surface_default, #f8f9fa);
+                color: var(--content_p1, #202124);
+                font-family: inherit;
+                font-size: 11px;
+                font-weight: 600;
+                text-align: center;
+                cursor: pointer;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            .wme-ps-panel .wme-ps-shortcut-controls > button.wme-ps-key-btn:hover {
+                background: var(--surface_variant, #f0f1f3);
+            }
+            .wme-ps-panel .wme-ps-shortcut-controls > button.wme-ps-key-btn.is-unassigned {
+                font-weight: 500;
+                font-style: italic;
+                color: var(--content_p2, #5f6368);
+            }
+            .wme-ps-panel .wme-ps-shortcut-controls > button.wme-ps-key-btn.is-recording {
+                border-color: var(--primary, #0073e6);
+                background: var(--primary, #0073e6);
+                color: var(--on_primary, #ffffff);
+                font-style: normal;
+            }
+            .wme-ps-panel .wme-ps-shortcut-controls > button.wme-ps-key-btn:focus-visible,
+            .wme-ps-panel .wme-ps-shortcut-controls > button.wme-ps-clear-btn:focus-visible {
+                outline: 2px solid var(--primary, #0073e6);
+                outline-offset: 1px;
+            }
+            .wme-ps-panel .wme-ps-shortcut-controls > button.wme-ps-clear-btn {
+                flex: 0 0 26px;
+                width: 26px !important;
+                height: 26px !important;
+                padding: 0 !important;
+                margin: 0 !important;
+                border: 1px solid var(--hairline, #dadce0);
+                border-radius: 4px;
+                background: var(--surface_default, #f8f9fa);
+                color: var(--content_p2, #5f6368);
+                font-family: inherit;
+                font-size: 11px;
+                line-height: 1;
+                cursor: pointer;
+            }
+            .wme-ps-panel .wme-ps-shortcut-controls > button.wme-ps-clear-btn:hover:not(:disabled) {
+                background: #E57373;
+                border-color: #D32F2F;
+                color: #fff;
+            }
+            .wme-ps-panel .wme-ps-shortcut-controls > button.wme-ps-clear-btn:disabled {
+                opacity: 0.4;
+                cursor: not-allowed;
+            }
+            .wme-ps-panel .wme-ps-guide-box {
+                padding: 6px 8px;
+                margin-bottom: 6px;
+                border-radius: 4px;
+                background: var(--surface_default, #f8f9fa);
+                border-left: 3px solid #29B6F6;
+            }
+            .wme-ps-panel .wme-ps-guide-box:last-child {
+                margin-bottom: 0;
+            }
+            .wme-ps-panel .wme-ps-guide-heading {
+                margin: 0 0 3px;
+                font-size: 11px;
+                font-weight: 700;
+                color: var(--content_p1, #202124);
+            }
+            .wme-ps-panel .wme-ps-guide-steps {
+                margin: 0;
+                padding-left: 15px;
+                font-size: 10px;
+                line-height: 1.4;
+                color: var(--content_default, #333333);
+            }
+            .wme-ps-panel .wme-ps-guide-steps li {
+                margin-bottom: 2px;
+            }
+            .wme-ps-panel .wme-ps-guide-steps li:last-child {
+                margin-bottom: 0;
+            }
+        `;
+        document.head.appendChild(style);
+    }
+
+    function buildCollapsibleCard({ cardKey, title, badgeId, badgeText, uiState }) {
+        const isCollapsed = Boolean(uiState[cardKey]);
+
+        const card = document.createElement('div');
+        card.className = isCollapsed ? 'wme-card wme-card-collapsed' : 'wme-card';
+
+        const header = document.createElement('div');
+        header.className = 'wme-card-header';
+        header.setAttribute('role', 'button');
+        header.setAttribute('tabindex', '0');
+        header.setAttribute('aria-expanded', String(!isCollapsed));
+
+        const caret = document.createElement('span');
+        caret.className = 'wme-caret';
+        caret.textContent = isCollapsed ? '▸' : '▾';
+
+        const titleEl = document.createElement('span');
+        titleEl.className = 'wme-card-title';
+        titleEl.textContent = title;
+
+        header.appendChild(caret);
+        header.appendChild(titleEl);
+
+        if (badgeId) {
+            const badge = document.createElement('span');
+            badge.className = 'wme-card-count';
+            badge.id = badgeId;
+            badge.textContent = badgeText || '';
+            header.appendChild(badge);
+        }
+
+        const body = document.createElement('div');
+        body.className = 'wme-card-body';
+
+        const toggleCard = () => {
+            const nextCollapsed = !card.classList.contains('wme-card-collapsed');
+            card.classList.toggle('wme-card-collapsed', nextCollapsed);
+            caret.textContent = nextCollapsed ? '▸' : '▾';
+            header.setAttribute('aria-expanded', String(!nextCollapsed));
+            const latestState = loadUiState();
+            latestState[cardKey] = nextCollapsed;
+            saveUiState(latestState);
+        };
+
+        header.addEventListener('click', toggleCard);
+        header.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                toggleCard();
+            }
+        });
+
+        card.appendChild(header);
+        card.appendChild(body);
+        return { card, body };
+    }
+
+    async function initSidebarTab() {
+        try {
+            const { tabLabel, tabPane } = await sdk.Sidebar.registerScriptTab();
+            sidebarTabPane = tabPane;
+
+            const isBeta = /beta/i.test(scriptName);
+            tabLabel.textContent = isBeta ? 'PS🅱️' : 'PS';
+            tabLabel.title = `${scriptName} v${scriptVersion}`;
+
+            injectSidebarStyles();
+
+            const uiState = loadUiState();
+            const currentDist = getSelectedDistance();
+            const currentHeldKeys = await getRegisteredShortcutKeys();
+            const currentShortcutText = formatShortcutDisplay(currentHeldKeys);
+
+            const panel = document.createElement('div');
+            panel.className = 'wme-script-panel wme-ps-panel';
+
+            // 1. Script heading (crimson house gradient)
+            const header = document.createElement('div');
+            header.className = 'wme-header';
+
+            const titleLink = document.createElement('a');
+            titleLink.className = 'wme-header-title';
+            titleLink.href = scriptPageUrl;
+            titleLink.target = '_blank';
+            titleLink.rel = 'noopener noreferrer';
+            titleLink.textContent = scriptName;
+            titleLink.title = `${scriptName} — open script page`;
+
+            const versionSpan = document.createElement('span');
+            versionSpan.className = 'wme-header-version';
+            versionSpan.textContent = `v${scriptVersion}`;
+
+            header.appendChild(titleLink);
+            header.appendChild(versionSpan);
+            panel.appendChild(header);
+
+            // 2. Parallel Distance card (synced two-way with segment edit panel)
+            const distCard = buildCollapsibleCard({
+                cardKey: 'distance',
+                title: 'Parallel Distance',
+                badgeId: 'wme-ps-distance-badge',
+                badgeText: `${currentDist} ${language.strMeters}`,
+                uiState
+            });
+
+            const distRow = document.createElement('div');
+            distRow.className = 'wme-ps-field-row';
+
+            const distLabel = document.createElement('label');
+            distLabel.className = 'wme-ps-field-label';
+            distLabel.setAttribute('for', 'wme-ps-distance-select');
+            distLabel.textContent = 'Gap between carriageways';
+
+            const distSelect = document.createElement('select');
+            distSelect.className = 'wme-ps-select';
+            distSelect.id = 'wme-ps-distance-select';
+            for (const val of DISTANCE_OPTIONS) {
+                const opt = document.createElement('option');
+                opt.value = String(val);
+                opt.textContent = `${val} ${language.strMeters}`;
+                distSelect.appendChild(opt);
+            }
+            distSelect.value = String(currentDist);
+            distSelect.addEventListener('change', () => {
+                setSelectedDistance(distSelect.value);
+            });
+
+            const distHint = document.createElement('p');
+            distHint.className = 'wme-ps-hint';
+            distHint.textContent = 'Shared by both Split Segments and Make Parallel, and synced live with the segment edit panel.';
+
+            distRow.appendChild(distLabel);
+            distRow.appendChild(distSelect);
+            distCard.body.appendChild(distRow);
+            distCard.body.appendChild(distHint);
+            panel.appendChild(distCard.card);
+
+            // 3. Keyboard Shortcut card (inline recorder + WME Keyboard Shortcuts sync)
+            const scCard = buildCollapsibleCard({
+                cardKey: 'shortcut',
+                title: 'Keyboard Shortcut',
+                badgeId: 'wme-ps-shortcut-badge',
+                badgeText: currentShortcutText || language.strShortcutBadgeNone,
+                uiState
+            });
+
+            const scTitle = document.createElement('div');
+            scTitle.className = 'wme-ps-field-label';
+            scTitle.textContent = 'Smart Action (Split / Make Parallel)';
+
+            const scControls = document.createElement('div');
+            scControls.className = 'wme-ps-shortcut-controls';
+
+            const recordBtn = document.createElement('button');
+            recordBtn.type = 'button';
+            recordBtn.id = 'wme-ps-shortcut-record';
+            recordBtn.className = currentShortcutText ? 'wme-ps-key-btn' : 'wme-ps-key-btn is-unassigned';
+            recordBtn.textContent = currentShortcutText || language.strShortcutUnassigned;
+            recordBtn.addEventListener('click', () => startShortcutRecording(recordBtn));
+
+            const clearBtn = document.createElement('button');
+            clearBtn.type = 'button';
+            clearBtn.id = 'wme-ps-shortcut-clear';
+            clearBtn.className = 'wme-ps-clear-btn';
+            clearBtn.title = 'Clear shortcut';
+            clearBtn.textContent = '✕';
+            clearBtn.disabled = !currentShortcutText;
+            clearBtn.addEventListener('click', async () => {
+                stopShortcutRecording();
+                await applyShortcutBinding(null, { saveOnSuccess: true, notifyOnConflict: false });
+            });
+
+            const scHint = document.createElement('p');
+            scHint.className = 'wme-ps-hint';
+            scHint.textContent = 'Click above to record keys (Backspace/Delete clears, Esc cancels), or set it in WME Keyboard Shortcuts. Automatically runs Split or Make Parallel based on your selection.';
+
+            scControls.appendChild(recordBtn);
+            scControls.appendChild(clearBtn);
+            scCard.body.appendChild(scTitle);
+            scCard.body.appendChild(scControls);
+            scCard.body.appendChild(scHint);
+            panel.appendChild(scCard.card);
+
+            // 4. How to Use card (brief instructions for both functionalities)
+            const guideCard = buildCollapsibleCard({
+                cardKey: 'guide',
+                title: 'How to Use',
+                badgeId: null,
+                badgeText: '',
+                uiState
+            });
+
+            const splitBox = document.createElement('div');
+            splitBox.className = 'wme-ps-guide-box';
+            splitBox.innerHTML = `
+                <div class="wme-ps-guide-heading">1. Split the segments</div>
+                <ol class="wme-ps-guide-steps">
+                    <li>Select <strong>1 or more connected two-way</strong> drivable segments (equal lanes on both sides).</li>
+                    <li>Pick the gap distance (${DISTANCE_OPTIONS[0]}–${DISTANCE_OPTIONS[DISTANCE_OPTIONS.length - 1]} m) and click <strong>Split the segments</strong> or press the shortcut.</li>
+                    <li>Auto-detects LHT/RHT driving side; always verify junction turns after multi-segment splits.</li>
+                </ol>
+            `;
+
+            const parallelBox = document.createElement('div');
+            parallelBox.className = 'wme-ps-guide-box';
+            parallelBox.innerHTML = `
+                <div class="wme-ps-guide-heading">2. Make it parallel</div>
+                <ol class="wme-ps-guide-steps">
+                    <li>Select <strong>2 or more one-way</strong> drivable segments.</li>
+                    <li>Click <strong>Make it parallel</strong> (or press the shortcut), then draw a guide line extending ≥${GUIDE_CLEARANCE_M} m past both ends (<strong>Esc</strong> cancels).</li>
+                    <li>Confirm to reshape and align the carriageways smoothly to the guide curve at the chosen gap.</li>
+                </ol>
+            `;
+
+            guideCard.body.appendChild(splitBox);
+            guideCard.body.appendChild(parallelBox);
+            panel.appendChild(guideCard.card);
+
+            tabPane.innerHTML = '';
+            tabPane.appendChild(panel);
+
+            // Refresh UI when user clicks the tab label or finishes closing WME's Shortcuts modal
+            tabLabel.addEventListener('click', () => {
+                syncDistanceUi();
+                syncShortcutFromSdk();
+            });
+            const scheduleVisibleShortcutSync = () => {
+                if (isRecordingShortcut || !sidebarTabPane || sidebarTabPane.offsetParent === null) return;
+                clearTimeout(shortcutSyncTimer);
+                shortcutSyncTimer = setTimeout(() => { syncShortcutFromSdk(); }, 150);
+            };
+            document.addEventListener('mouseup', scheduleVisibleShortcutSync);
+            document.addEventListener('keyup', scheduleVisibleShortcutSync);
+        } catch (err) {
+            console.error(`${scriptName} failed to register Scripts sidebar tab:`, err);
+        }
     }
 
     // ─── Selection handler ───────────────────────────────────────────────────
@@ -297,42 +1294,22 @@ Migrated to WME SDK by kid4rm90s
         );
         if (seq !== undefined && seq !== selectionSeq) return;
 
-        // ── Check 1: split-segment conditions (all two-way, symmetrical lanes, drivable) ──
-        let canSplit = true;
-        // ── Check 2: make-parallel conditions (all one-way, ≥2 segments, drivable) ────────
-        let canMakeParallel = selection.ids.length >= 2;
-
-        for (const seg of segments) {
-            if (!seg) continue;
-            if (!isEligibleSegment(seg)) {
-                canSplit = false;
-                canMakeParallel = false;
-                continue;
-            }
-            const fwdLanes = seg.fromLanesInfo?.numberOfLanes ?? 0;
-            const revLanes = seg.toLanesInfo?.numberOfLanes ?? 0;
-            if (fwdLanes !== revLanes || !seg.isTwoWay) {
-                canSplit = false;
-            }
-            if (seg.isTwoWay) {
-                canMakeParallel = false;
-            }
-        }
+        const { canSplit, canMakeParallel } = evaluateSegmentSelection(segments);
 
         if (!canSplit && !canMakeParallel) return;
 
         // ── Create shared container (once) ──────────────────────────────────
         if (document.getElementById('split-segment') === null) {
             const strMeters = language.strMeters;
+            const currentDist = getSelectedDistance();
 
             const selSegmentsDistance = document.createElement('wz-select');
             selSegmentsDistance.id = 'segmentsDistance';
             selSegmentsDistance.setAttribute('data-type', 'numeric');
-            selSegmentsDistance.setAttribute('value', '5');
+            selSegmentsDistance.setAttribute('value', String(currentDist));
             selSegmentsDistance.style.cssText = 'width: 45%;float:left;';
 
-            const distanceOptions = [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 19, 21, 23, 25, 27, 30, 32, 35, 37, 40, 42, 45];
-            for (const val of distanceOptions) {
+            for (const val of DISTANCE_OPTIONS) {
                 const opt = document.createElement('wz-option');
                 opt.setAttribute('value', String(val));
                 opt.textContent = `${val} ${strMeters}`;
@@ -375,13 +1352,13 @@ Migrated to WME SDK by kid4rm90s
             const attrForm = document.querySelector('#segment-edit-general .attributes-form');
             if (attrForm) attrForm.insertAdjacentElement('afterend', cnt);
 
-            // Restore saved distance preference
-            const savedDist = localStorage.getItem('metersSplitSegment');
-            if (savedDist) selSegmentsDistance.setAttribute('value', savedDist);
-
             selSegmentsDistance.addEventListener('change', function () {
-                localStorage.setItem('metersSplitSegment', selSegmentsDistance.value);
+                if (!isSyncingDistance) setSelectedDistance(selSegmentsDistance.value);
             });
+        } else {
+            // Keep segment panel dropdown synced if user changed distance in the sidebar tab
+            const saved = localStorage.getItem(DISTANCE_STORAGE_KEY);
+            if (saved !== null) syncDistanceUi(parseFloat(saved));
         }
 
         // ── Toggle button visibility ────────────────────────────────────────
@@ -515,7 +1492,7 @@ Migrated to WME SDK by kid4rm90s
             return;
         }
 
-        const distance = parseFloat(document.getElementById('segmentsDistance').value);
+        const distance = getSelectedDistance();
         console.log(`${scriptName} executeSplit start — distance:`, distance);
 
         isRunning = true;
@@ -827,7 +1804,7 @@ Migrated to WME SDK by kid4rm90s
             return;
         }
 
-        const distance = parseFloat(document.getElementById('segmentsDistance').value);
+        const distance = getSelectedDistance();
         if (!Number.isFinite(distance) || distance <= 0 || distance > MAX_PARALLEL_GAP_M) {
             WazeToastr.Alerts.error(scriptName, language.strMakeParallelBadDistance);
             return;
@@ -2293,6 +3270,22 @@ Migrated to WME SDK by kid4rm90s
 })();
 
 /* Changelog 
+2026.12.01.02 - Added Scripts sidebar tab (`PS🅱️`), two-way distance sync, and smart keyboard shortcut:
+                 - SIDEBAR TAB (`sdk.Sidebar.registerScriptTab()`): Mode A single-panel UI using verified
+                   WME CSS custom properties (`--background_default`, `--surface_default`, `--content_p1`,
+                   `--hairline`, `--primary`), house crimson heading gradient (`#DC143C` → `#7d0b22`) with
+                   script name + version, and collapsible cards with 3px cyan accent bars (`#29B6F6`) whose
+                   collapse states persist in `localStorage`.
+                 - TWO-WAY DISTANCE SYNC: editable gap selector (5–45 m) in the sidebar tab stays synced
+                   live with `#segmentsDistance` in the segment edit panel and `metersSplitSegment` in
+                   `localStorage`, and `getSelectedDistance()` safely reads the value even when triggered
+                   before the segment edit panel mounts.
+                 - SMART KEYBOARD SHORTCUT (`sdk.Shortcuts` + `WMEKeyCodes`): single context-aware shortcut
+                   that runs Split (drivable two-way segments with equal lanes) or Make Parallel (2+ drivable
+                   one-way segments), using `WMEKeyCodes` (`normalize`, `comboCandidates`, `fromEvent`,
+                   `equals`, `isResolvableCombo`) as the single source of truth for both inline click-to-record
+                   in the sidebar tab and two-way sync with WME's native Keyboard Shortcuts modal.
+                 - QUICK GUIDE: added concise usage instructions for both Split and Make Parallel.
 2026.12.01.01 - Migrated to official WME SDK async mode (`mode: 'async'`, v2.371+) and native
                  `Segments.connectSegments` (v2.382+):
                  - ASYNC SDK: `getWmeSdk({ mode: 'async', ... })` (`AsyncWmeSDK`); all `DataModel`,
