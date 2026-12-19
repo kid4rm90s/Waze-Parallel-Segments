@@ -19,14 +19,18 @@ Supports both **left-hand traffic (LHT)** and **right-hand traffic (RHT)** count
 ### Make it parallel
 
 - **Guide-line driven alignment** — Select two or more one-way segments, draw a guide line on the map, and the segments are reshaped to become parallel to it at the specified distance.
-- **Curve following** — Segments follow the guide line's curvature (offset-line slicing), so they stay smooth instead of kinking.
+- **Arc-length curve following** — Nodes are placed by arc length along the guide with mitered inside corners and rounded outside arcs, keeping segments smooth and evenly spaced around bends.
 - **Automatic side assignment** — Segments are placed on the correct side of the guide line; independent chains on the same side are spread outward into a parallel pair.
+- **Turn-state preservation** — Snapshots and restores existing allowed and forbidden turns at every affected node rather than blindly enabling all turns.
 - **Cancellable drawing** — Pressing Escape while drawing the guide line silently cancels the operation.
 
 ### Shared
 
-- **Traffic side auto-detection** — Automatically detects whether the country uses LHT or RHT via the WME SDK's segment → street → city → country chain (with viewport-based fallback). Carriageways are placed on the correct physical side of the road.
-- **Pedestrian road exclusion** — Pedestrian road types are automatically skipped.
+- **Scripts sidebar tab (`PS🛣️`)** — Collapsible panel following WME light and dark themes, with a live two-way synced gap distance selector (5–45 m), inline keyboard shortcut recorder, and quick usage guide.
+- **Smart keyboard shortcut** — Single context-aware shortcut that automatically runs *Split* (drivable two-way segments with equal lanes) or *Make it parallel* (2+ drivable one-way segments). Record keys inline in the sidebar tab (Backspace/Delete clears, Esc cancels) or configure it in WME's native Keyboard Shortcuts modal — both stay synced.
+- **Traffic side auto-detection** — Automatically detects whether the country uses LHT or RHT via `Segments.getAddress()` with `Countries.getTopCountry()` fallback. Carriageways are placed on the correct physical side of the road.
+- **Non-drivable road exclusion** — Automatically skips non-drivable segments (`isDrivable === false`) and excluded types (walking trail, walkway, pedestrian boardwalk, ferry, stairway, railroad, runway/taxiway).
+- **Automatic rollback on error** — If an operation fails partway through, its mutations are undone automatically.
 - **Script update monitoring** — Checks for new versions on GreasyFork.
 
 ## Installation
@@ -39,21 +43,21 @@ Supports both **left-hand traffic (LHT)** and **right-hand traffic (RHT)** count
 
 ### Single Segment
 1. Select a two-way road segment in the WME.
-2. The **"Distance between the two parallel segments"** dropdown and **"Split the segments"** button appear in the segment edit panel.
-3. Choose the desired gap distance and click **"Split the segments"**.
+2. The **"Distance between the two parallel segments"** dropdown and **"Split the segments"** button appear in the segment edit panel (the gap distance can also be changed in the **PS🛣️** Scripts sidebar tab — both stay synced).
+3. Choose the desired gap distance and click **"Split the segments"** (or press your configured smart keyboard shortcut).
 
 ### Multiple Segments (Chain)
 1. Select multiple connected two-way segments **sequentially** (from one end of the road to the other).
-2. A confirmation dialog will remind you to verify the result after splitting.
-3. Click **"Continue"** to proceed. The script will automatically order the segments, split each one, and connect the resulting parallel segments with junction nodes.
+2. Click **"Split the segments"** (or press the smart keyboard shortcut). A confirmation dialog will remind you to verify the result after splitting.
+3. Click **"Continue"** to proceed. The script will automatically order the segments, split each one, and connect the resulting parallel carriageways with junction nodes.
 
 > ⚠️ **Always verify the results** after a multi-segment split — especially turn restrictions at the newly created junction nodes.
 
 ### Make It Parallel
 1. Select **two or more one-way segments** (e.g. the two carriageways of a divided road you want to realign).
-2. Click **"Make it parallel"** in the segment edit panel.
-3. **Draw a guide line** on the map. It must extend past both ends of the selected segments (a small clearance at each end is required).
-4. If you selected more than two segments, a confirmation dialog will appear — click **"Continue"** to proceed.
+2. Click **"Make it parallel"** in the segment edit panel (or press your configured smart keyboard shortcut).
+3. **Draw a guide line** on the map. It must extend at least **5 m** past both ends of the selected segments.
+4. Confirm in the dialog by clicking **"Continue"**.
 5. The segments are reshaped to become parallel to the guide line at the chosen gap distance. Press **Escape** while drawing to cancel.
 
 > 💡 **Tip:** Draw the guide line between the two sides without crossing them — the script figures out which side each segment is on and spreads independent chains outward as a parallel pair.
@@ -71,27 +75,31 @@ Supports both **left-hand traffic (LHT)** and **right-hand traffic (RHT)** count
 5. **Apply the new geometry** — The two new segments get their updated shapes.
 6. **Set direction** — Both segments are set to **one-way** (A→B), so traffic flows in opposite directions on each carriageway.
 7. **Enable turns** — Turns are activated at all junction nodes so traffic can enter and exit the new roads.
-8. **Connect multiple segments** — If you selected more than one connected segment, the script also creates junction nodes between the parallel carriageways at each connection point.
+8. **Connect multiple segments** — If you selected more than one connected segment, the script computes the true intersection of the offset carriageways at each interior junction (or the perpendicular foot on straight-through joins), aligns endpoints and dead-end nodes, and connects each carriageway pair via `sdk.DataModel.Segments.connectSegments()`.
 
 ### Make It Parallel
 
-1. **Draw a guide line** — After clicking **"Make it parallel"**, the script uses `sdk.Map.drawLine()` to let you draw a reference line on the map.
-2. **Validate** — The line is checked to ensure it is longer than the selected segment span (with a minimum clearance at each end).
+1. **Draw a guide line** — After clicking **"Make it parallel"** (or triggering the shortcut), the script uses `sdk.Map.drawLine()` to let you draw a reference line on the map.
+2. **Validate** — The line is de-duplicated, simplified, and checked to ensure it extends at least 5 m past both ends of the selected segments.
 3. **Detect sides** — Each segment's side (left/right of the guide line) is determined from its midpoint.
 4. **Group into chains** — Independent chains of connected segments are detected. If exactly two chains exist on the same side, the closer one is flipped so they spread outward as a parallel pair.
 5. **Make chains consistent** — Mixed-side segments within a chain are forced to the chain's majority side to avoid cross-side node collapse.
-6. **Slice & offset** — The guide line is sliced per side, offset by half the chosen distance, and each segment is reshaped to follow its slice.
-7. **Move nodes & update geometry** — Junction nodes are repositioned from the slice endpoints and all segment geometries are updated, then turns are re-allowed at every modified node. The whole operation supports full undo.
+6. **Slice & offset** — Nodes are positioned by arc length along the guide, with mitered concave corners and rounded convex arcs, and segment endpoints are reconciled with their node positions (aborting cleanly if a segment would collapse).
+7. **Snapshot turns, move nodes & update geometry** — Existing turn states (allowed and forbidden) are snapshotted, junction nodes are moved (`Nodes.moveNode`), segment geometries are updated (`Segments.updateSegment`), and the snapshotted turn states are restored. The operation supports full undo and rolls back automatically on failure.
 
 ## Technical Details
 
-- **API**: Fully migrated to the [WME SDK](https://www.waze.com/editor/sdk) — no legacy `Waze/Action/*` actions except `AddNode` (which has no SDK replacement for multi-segment junctions).
-- **Geometry**: All point-offset math uses [Turf.js](https://turfjs.org/) (WGS84 coordinate space). Line intersection helpers remain as plain JS functions.
+- **API**: 100% pure async [WME SDK](https://www.waze.com/editor/sdk) (`mode: 'async'`), including native `Segments.connectSegments` and `Nodes.moveNode` — no legacy `Waze/Action/*` or `W.model` calls.
+- **Dependencies**: [Turf.js](https://turfjs.org/) (WGS84 geometry & offsets), `WazeToastr` (alerts & update monitor), and `WME Key Codes` (shortcut normalization & sync).
 
 ## Changelog Highlights
 
 | Version | Changes |
 |---------|---------|
+| 2026.12.19.03 | Fixed multi-segment split save error (Descartes code 705) by moving existing dead-end nodes before `Segments.connectSegments()`, added post-connect edge-to-node verification, and gated all `console.log` output behind `DEBUG`. |
+| 2026.12.01.02 | Added **PS🛣️** Scripts sidebar tab, live two-way gap distance sync, quick usage guide, and context-aware smart keyboard shortcut with inline recorder and WME Keyboard Shortcuts sync. |
+| 2026.12.01.01 | Migrated to official async WME SDK (`mode: 'async'`) and native `Segments.connectSegments` (100% pure SDK — removed legacy `AddNode` and `wme-sdk-plus`). |
+| 2026.09.24–25 | Arc-length Make-it-parallel placement with rounded convex / mitered concave corners, turn-state preservation, automatic rollback on error, and true-intersection interior junction placement for multi-segment splits. |
 | 2026.08.04.01 | Continued "Make it parallel" refinements — stable chain-side handling, no segment shortening, aligned junction nodes across lanes. |
 | 2026.07.26.02 | **Added "Make it parallel" feature** — select one-way segments, draw a guide line, and they become parallel at the specified distance. |
 | 2026.07.27.01–11 | Series of "Make it parallel" fixes: kinking on curves, cross-side distortion, overlap on same-side chains, chain-side swapping, per-side projection ranges, and cross-side node alignment. |
