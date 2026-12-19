@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Waze Parallel Segments Beta
-// @version      2026.12.01.02
+// @version      2026.12.19.03
 // @description  Splits two-way segments into parallel one-way carriageways, and adjusts existing one-way segments to be parallel to a user-drawn guide line. Supports both left-hand and right-hand traffic countries.
 // @author       kid4rm90s & copilot (original author J0N4S13)
 // @include 	 /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor.*$/
@@ -31,8 +31,7 @@ Migrated to WME SDK by kid4rm90s
 
     // ─── Script metadata ────────────────────────────────────────────────────────
     const updateMessage = `<strong>What's new?</strong><br>` +
-        `• Added the <strong>PS🅱️</strong> Scripts sidebar tab displaying script name, version, two-way synced parallel distance selector, quick usage guide, and smart keyboard shortcut.<br>` +
-        `• Added a smart keyboard shortcut (runs <em>Split</em> or <em>Make it parallel</em> based on selection) with both inline click-to-record and native WME Keyboard Shortcuts sync.<br><br>` +
+        `• Fixed multi-segment split save error<br><br>` +
         `<em>Enjoy Mapping!</em>`;
     const scriptName = GM_info.script.name;
     const scriptVersion = GM_info.script.version;
@@ -153,8 +152,8 @@ Migrated to WME SDK by kid4rm90s
     }
 
     // ─── Debug tracing ───────────────────────────────────────────────────────
-    // Flip to true when diagnosing geometry problems. Keeps normal runs free of
-    // per-vertex coordinate dumps, which are expensive on large selections.
+    // Set to true to show all console.log output in DevTools; when false, all
+    // console.log messages are silenced (warnings and errors still appear).
     const DEBUG = false;
     const log = (...args) => { if (DEBUG) console.log(...args); };
 
@@ -175,11 +174,11 @@ Migrated to WME SDK by kid4rm90s
                 const address = await sdk.DataModel.Segments.getAddress({ segmentId });
                 if (address?.country != null) {
                     isLeftHandTraffic = address.country.isLeftHandTraffic ?? true;
-                    console.log(`${scriptName} Traffic side:`, isLeftHandTraffic ? 'LHT' : 'RHT', '— country (from segment address):', address.country.name);
+                    log(`${scriptName} Traffic side:`, isLeftHandTraffic ? 'LHT' : 'RHT', '— country (from segment address):', address.country.name);
                     return;
                 }
             } catch (e) {
-                console.log(`${scriptName} Segment-address country detection failed:`, e);
+                log(`${scriptName} Segment-address country detection failed:`, e);
             }
         }
         // Fallback: top country for the current map view.
@@ -187,13 +186,13 @@ Migrated to WME SDK by kid4rm90s
             const topCountry = await sdk.DataModel.Countries.getTopCountry();
             if (topCountry != null) {
                 isLeftHandTraffic = topCountry.isLeftHandTraffic ?? true;
-                console.log(`${scriptName} Traffic side:`, isLeftHandTraffic ? 'LHT' : 'RHT', '— country (from getTopCountry):', topCountry.name);
+                log(`${scriptName} Traffic side:`, isLeftHandTraffic ? 'LHT' : 'RHT', '— country (from getTopCountry):', topCountry.name);
                 return;
             }
         } catch (e) {
-            console.log(`${scriptName} getTopCountry() failed:`, e);
+            log(`${scriptName} getTopCountry() failed:`, e);
         }
-        console.log(`${scriptName} Could not detect traffic side — keeping`, isLeftHandTraffic ? 'LHT' : 'RHT');
+        log(`${scriptName} Could not detect traffic side — keeping`, isLeftHandTraffic ? 'LHT' : 'RHT');
     }
 
     // ─── Bootstrap ───────────────────────────────────────────────────────────
@@ -1377,7 +1376,7 @@ Migrated to WME SDK by kid4rm90s
             if (!selection || selection.objectType !== 'segment') return [];
             selectedIds = selection.ids;
         }
-        console.log(`${scriptName} orderSegments: total selected =`, selectedIds.length, 'ids =', selectedIds);
+        log(`${scriptName} orderSegments: total selected =`, selectedIds.length, 'ids =', selectedIds);
 
         const loadedSegs = await Promise.all(
             selectedIds.map((segId) => sdk.DataModel.Segments.getById({ segmentId: segId }))
@@ -1390,8 +1389,8 @@ Migrated to WME SDK by kid4rm90s
         const nodeOccurrences = [];
         for (const segId of selectedIds) {
             const seg = segById.get(segId);
-            if (!seg) { console.log(`${scriptName} orderSegments: segment not found in model:`, segId); continue; }
-            console.log(`${scriptName} orderSegments: seg ${segId} fromNode=${seg.fromNodeId} toNode=${seg.toNodeId}`);
+            if (!seg) { log(`${scriptName} orderSegments: segment not found in model:`, segId); continue; }
+            log(`${scriptName} orderSegments: seg ${segId} fromNode=${seg.fromNodeId} toNode=${seg.toNodeId}`);
             if (nodeOccurrences.length > 0) {
                 let fromExists = false;
                 let toExists = false;
@@ -1406,17 +1405,17 @@ Migrated to WME SDK by kid4rm90s
                 nodeOccurrences.push([seg.toNodeId, 1]);
             }
         }
-        console.log(`${scriptName} orderSegments: node occurrence map =`, nodeOccurrences);
+        log(`${scriptName} orderSegments: node occurrence map =`, nodeOccurrences);
 
         let nextNodeId = null;
         for (const entry of nodeOccurrences) {
             if (entry[1] === 1) { nextNodeId = entry[0]; break; }
         }
-        console.log(`${scriptName} orderSegments: start node =`, nextNodeId);
+        log(`${scriptName} orderSegments: start node =`, nextNodeId);
 
         if (nextNodeId === null) {
             // Circular selection or disconnected — fall back to original order
-            console.log(`${scriptName} orderSegments: no endpoint node found (circular?), using original order`);
+            log(`${scriptName} orderSegments: no endpoint node found (circular?), using original order`);
             return [...selectedIds];
         }
 
@@ -1430,14 +1429,14 @@ Migrated to WME SDK by kid4rm90s
                 const seg = segById.get(segId);
                 if (!seg) { remaining.delete(segId); found = true; break; }
                 if (seg.fromNodeId === nextNodeId) {
-                    console.log(`${scriptName} orderSegments: placed seg ${segId} (fromNode match, next=${seg.toNodeId})`);
+                    log(`${scriptName} orderSegments: placed seg ${segId} (fromNode match, next=${seg.toNodeId})`);
                     orderedSegIds.push(segId);
                     nextNodeId = seg.toNodeId;
                     remaining.delete(segId);
                     found = true;
                     break;
                 } else if (seg.toNodeId === nextNodeId) {
-                    console.log(`${scriptName} orderSegments: placed seg ${segId} (toNode match, next=${seg.fromNodeId})`);
+                    log(`${scriptName} orderSegments: placed seg ${segId} (toNode match, next=${seg.fromNodeId})`);
                     orderedSegIds.push(segId);
                     nextNodeId = seg.fromNodeId;
                     remaining.delete(segId);
@@ -1446,11 +1445,11 @@ Migrated to WME SDK by kid4rm90s
                 }
             }
             if (!found) {
-                console.log(`${scriptName} orderSegments: chain broken at node`, nextNodeId, '— remaining unplaced:', [...remaining]);
+                log(`${scriptName} orderSegments: chain broken at node`, nextNodeId, '— remaining unplaced:', [...remaining]);
                 break;
             }
         }
-        console.log(`${scriptName} orderSegments: result =`, orderedSegIds);
+        log(`${scriptName} orderSegments: result =`, orderedSegIds);
         return orderedSegIds;
     }
 
@@ -1493,7 +1492,7 @@ Migrated to WME SDK by kid4rm90s
         }
 
         const distance = getSelectedDistance();
-        console.log(`${scriptName} executeSplit start — distance:`, distance);
+        log(`${scriptName} executeSplit start — distance:`, distance);
 
         isRunning = true;
         setActionButtonsDisabled(true);
@@ -1511,17 +1510,17 @@ Migrated to WME SDK by kid4rm90s
                 : await sdk.Editing.getSelection();
             const rawIds = currentSelection?.ids ?? [];
             const orderedSegIds = await orderSegments(rawIds);
-            console.log(`${scriptName} executeSplit: ordered segment IDs =`, orderedSegIds,
+            log(`${scriptName} executeSplit: ordered segment IDs =`, orderedSegIds,
                 '(', orderedSegIds.length, 'of', rawIds.length, 'selected)');
 
             if (orderedSegIds.length === 0) {
-                console.log(`${scriptName} executeSplit: nothing to split`);
+                log(`${scriptName} executeSplit: nothing to split`);
                 return;
             }
 
             // Lazy traffic-side detection — use first segment for accurate per-segment address lookup.
             await detectTrafficSide(orderedSegIds[0]);
-            console.log(`${scriptName} executeSplit: isLeftHandTraffic =`, isLeftHandTraffic);
+            log(`${scriptName} executeSplit: isLeftHandTraffic =`, isLeftHandTraffic);
 
             const isMultiSeg = orderedSegIds.length > 1;
             const unsavedBefore = await sdk.Editing.getUnsavedChangesCount();
@@ -1537,7 +1536,7 @@ Migrated to WME SDK by kid4rm90s
             }
 
             const { leftSegIds: splitLeft, rightSegIds: splitRight } = produced;
-            console.log(`${scriptName} executeSplit done — left segs:`, splitLeft, '/ right segs:', splitRight);
+            log(`${scriptName} executeSplit done — left segs:`, splitLeft, '/ right segs:', splitRight);
             if (splitLeft.length > 0) {
                 WazeToastr.Alerts.success(
                     scriptName,
@@ -1566,12 +1565,53 @@ Migrated to WME SDK by kid4rm90s
             const coords = sdkSeg.geometry.coordinates.map(c => [...c]);
             const idx = nearestEndIndex(coords, refCoord).index;
             if (coords[idx][0] === pointCoord[0] && coords[idx][1] === pointCoord[1]) return;
-            coords[idx] = [...pointCoord];
-            await sdk.DataModel.Segments.updateSegment({
-                segmentId,
-                geometry: { type: 'LineString', coordinates: coords }
-            });
-            console.log(`${scriptName} junction ${label}: pulled prev carriageway ${segmentId} end #${idx} onto the junction point`);
+
+            const oldCoord = [...coords[idx]];
+            const endNodeId = idx === 0 ? sdkSeg.fromNodeId : sdkSeg.toNodeId;
+
+            // Segments.updateSegment updates the segment geometry without moving an
+            // existing dead-end node; Segments.connectSegments then reuses that node at
+            // its old coordinate, causing Descartes save error 705 ("segment is connected
+            // to node, but has a different coordinate at edge"). Move the dead-end node
+            // first (only when it belongs solely to this segment), then ensure the
+            // segment's edge coordinate matches exactly.
+            if (endNodeId != null) {
+                const endNode = await sdk.DataModel.Nodes.getById({ nodeId: endNodeId });
+                const attached = endNode?.connectedSegmentIds ?? [];
+                if (endNode && (attached.length === 0 || (attached.length === 1 && attached[0] === segmentId))) {
+                    await sdk.DataModel.Nodes.moveNode({
+                        id: endNodeId,
+                        geometry: { type: 'Point', coordinates: [...pointCoord] }
+                    });
+                }
+            }
+
+            const midSeg = await sdk.DataModel.Segments.getById({ segmentId });
+            const midCoords = (midSeg?.geometry?.coordinates ?? coords).map(c => [...c]);
+            if (midCoords[idx][0] !== pointCoord[0] || midCoords[idx][1] !== pointCoord[1]) {
+                midCoords[idx] = [...pointCoord];
+                await sdk.DataModel.Segments.updateSegment({
+                    segmentId,
+                    geometry: { type: 'LineString', coordinates: midCoords }
+                });
+            }
+
+            const afterSeg = await sdk.DataModel.Segments.getById({ segmentId });
+            const afterCoord = afterSeg?.geometry?.coordinates?.[idx];
+            const afterNodeId = idx === 0 ? afterSeg?.fromNodeId : afterSeg?.toNodeId;
+            const exactMatch = Boolean(afterCoord && afterCoord[0] === pointCoord[0] && afterCoord[1] === pointCoord[1]);
+            log(
+                `${scriptName} junction ${label}: pulled prev carriageway ${segmentId} end #${idx} ` +
+                `(${JSON.stringify(oldCoord)} → ${JSON.stringify(pointCoord)}; ` +
+                `stored=${JSON.stringify(afterCoord)}, exact=${exactMatch}, ` +
+                `endNode: ${endNodeId} → ${afterNodeId})`
+            );
+            if (!exactMatch) {
+                console.warn(
+                    `${scriptName} junction ${label}: pullCarriagewayEnd MISMATCH on seg ${segmentId} end #${idx} — ` +
+                    `wanted ${JSON.stringify(pointCoord)}, model kept ${JSON.stringify(afterCoord)}`
+                );
+            }
         }
 
         const leftSegIds = [];
@@ -1586,7 +1626,7 @@ Migrated to WME SDK by kid4rm90s
             const idsegment = orderedSegIds[i];
             const segment = await sdk.DataModel.Segments.getById({ segmentId: idsegment });
             if (!segment) {
-                console.log(`${scriptName} executeSplit: segment not found in model (may already be split):`, idsegment);
+                log(`${scriptName} executeSplit: segment not found in model (may already be split):`, idsegment);
                 continue;
             }
 
@@ -1605,7 +1645,7 @@ Migrated to WME SDK by kid4rm90s
                 }
             }
 
-            console.log(`${scriptName} executeSplit: Segment ${i}: id=${idsegment} connMode=${connMode}  fromNode=${segment.fromNodeId} toNode=${segment.toNodeId}  lastA=${last_node_A} lastB=${last_node_B}`);
+            log(`${scriptName} executeSplit: Segment ${i}: id=${idsegment} connMode=${connMode}  fromNode=${segment.fromNodeId} toNode=${segment.toNodeId}  lastA=${last_node_A} lastB=${last_node_B}`);
 
             if (connMode === 'AA' || connMode === 'BB') {
                 last_node_A = segment.toNodeId;
@@ -1632,11 +1672,11 @@ Migrated to WME SDK by kid4rm90s
 
             const segments = await createSegments(segment, distance, connMode, junctionSnap);
             if (!segments) {
-                console.log(`${scriptName} executeSplit: createSegments returned null for segment`, idsegment);
+                log(`${scriptName} executeSplit: createSegments returned null for segment`, idsegment);
                 continue;
             }
-            console.log(`${scriptName} executeSplit: Segment ${i} split → left=${segments[0]} right=${segments[1]}`);
-            console.log(`${scriptName} executeSplit: Coord cache after split:`,
+            log(`${scriptName} executeSplit: Segment ${i} split → left=${segments[0]} right=${segments[1]}`);
+            log(`${scriptName} executeSplit: Coord cache after split:`,
                 'L[0]:', JSON.stringify(last_coord_left_first),
                 'L[-1]:', JSON.stringify(last_coord_left_last),
                 'R[0]:', JSON.stringify(last_coord_right_first),
@@ -1669,14 +1709,14 @@ Migrated to WME SDK by kid4rm90s
                     // These MUST be the previous segment's cached junction ends — the same
                     // values createSegments() copied into this geometry — so the selection
                     // has to follow junctionAtEnd() exactly.
-                    console.log(`${scriptName} SDK segment not found for coord read, falling back to cache. left:`, segments[0], 'right:', segments[1]);
+                    log(`${scriptName} SDK segment not found for coord read, falling back to cache. left:`, segments[0], 'right:', segments[1]);
                     const atEnd = junctionAtEnd(connMode);
                     leftCoord  = { type: 'Point', coordinates: atEnd ? last_coord_left_first  : last_coord_left_last };
                     rightCoord = { type: 'Point', coordinates: atEnd ? last_coord_right_last : last_coord_right_first };
                 }
 
-                console.log(`${scriptName} connectSegments LEFT  coord=${JSON.stringify(leftCoord)}  segs: prev=${prevLeftId} curr=${segments[0]}`);
-                console.log(`${scriptName} connectSegments RIGHT coord=${JSON.stringify(rightCoord)} segs: prev=${prevRightId} curr=${segments[1]}`);
+                log(`${scriptName} connectSegments LEFT  coord=${JSON.stringify(leftCoord)}  segs: prev=${prevLeftId} curr=${segments[0]}`);
+                log(`${scriptName} connectSegments RIGHT coord=${JSON.stringify(rightCoord)} segs: prev=${prevRightId} curr=${segments[1]}`);
 
                 // Both carriageways must END on the exact same junction coordinate so
                 // Segments.connectSegments sees a shared endpoint. createSegments already
@@ -1710,7 +1750,7 @@ Migrated to WME SDK by kid4rm90s
                         point: leftCoord
                     });
                 } else {
-                    console.log(`${scriptName} connectSegments LEFT skipped — missing:`, { prevLeft: !!prevLeftAfter, currLeft: !!currLeftAfter, leftCoord });
+                    log(`${scriptName} connectSegments LEFT skipped — missing:`, { prevLeft: !!prevLeftAfter, currLeft: !!currLeftAfter, leftCoord });
                 }
                 if (prevRightAfter && currRightAfter && rightCoord?.coordinates) {
                     connectionsToMake.push({
@@ -1719,7 +1759,7 @@ Migrated to WME SDK by kid4rm90s
                         point: rightCoord
                     });
                 } else {
-                    console.log(`${scriptName} connectSegments RIGHT skipped — missing:`, { prevRight: !!prevRightAfter, currRight: !!currRightAfter, rightCoord });
+                    log(`${scriptName} connectSegments RIGHT skipped — missing:`, { prevRight: !!prevRightAfter, currRight: !!currRightAfter, rightCoord });
                 }
             }
 
@@ -1730,7 +1770,7 @@ Migrated to WME SDK by kid4rm90s
         // ── Phase 2: connect interior carriageway pairs via SDK connectSegments ──
         const connectedNodeIds = [];
         if (isMultiSeg) {
-            console.log(`${scriptName} Connecting ${connectionsToMake.length} carriageway pair(s) via Segments.connectSegments`);
+            log(`${scriptName} Connecting ${connectionsToMake.length} carriageway pair(s) via Segments.connectSegments`);
             for (const conn of connectionsToMake) {
                 const nodeId = await sdk.DataModel.Segments.connectSegments({
                     segmentIds: conn.segmentIds,
@@ -1753,7 +1793,7 @@ Migrated to WME SDK by kid4rm90s
         for (let k = 0; k < producedSegIds.length; k++) {
             const seg = producedSegs[k];
             if (!seg) {
-                console.log(`${scriptName} allowNodeTurns: SDK segment missing for seg`, producedSegIds[k]);
+                log(`${scriptName} allowNodeTurns: SDK segment missing for seg`, producedSegIds[k]);
                 continue;
             }
             if (seg.fromNodeId != null) targetNodeIds.add(seg.fromNodeId);
@@ -1769,7 +1809,7 @@ Migrated to WME SDK by kid4rm90s
                 try {
                     if (!(await sdk.DataModel.Nodes.canEditTurns({ nodeId }))) {
                         skippedCount++;
-                        console.log(`${scriptName} allowNodeTurns: skipping node ${nodeId} (no turn-edit permission)`);
+                        log(`${scriptName} allowNodeTurns: skipping node ${nodeId} (no turn-edit permission)`);
                         continue;
                     }
                     await sdk.DataModel.Nodes.allowNodeTurns({ nodeId, allow: true });
@@ -1779,7 +1819,7 @@ Migrated to WME SDK by kid4rm90s
                     console.warn(`${scriptName} allowNodeTurns failed for node ${nodeId}:`, turnEx);
                 }
             }
-            console.log(`${scriptName} allowNodeTurns: enabled on ${allowedCount} node(s), skipped ${skippedCount} across ${producedSegIds.length} produced segments`);
+            log(`${scriptName} allowNodeTurns: enabled on ${allowedCount} node(s), skipped ${skippedCount} across ${producedSegIds.length} produced segments`);
         }
 
         return { leftSegIds, rightSegIds };
@@ -1826,7 +1866,7 @@ Migrated to WME SDK by kid4rm90s
         } catch (ex) {
             if (ex instanceof sdk.Errors.InvalidStateError) {
                 // User cancelled drawing — ignore silently
-                console.log(`${scriptName} Make parallel drawing cancelled`);
+                log(`${scriptName} Make parallel drawing cancelled`);
             } else {
                 console.error(`${scriptName} Make parallel error:`, ex);
             }
@@ -2800,14 +2840,14 @@ Migrated to WME SDK by kid4rm90s
             if (coords && coords.length >= 2) prevEnds.push(coords[0], coords[coords.length - 1]);
         }
         if (prevEnds.length === 0) {
-            console.log(`${scriptName} parallelJunctionSnap: no usable previous carriageway geometry`);
+            log(`${scriptName} parallelJunctionSnap: no usable previous carriageway geometry`);
             return null;
         }
 
         const origCoords = currSeg.geometry.coordinates;
         const ends = junctionEndOfOriginal(origCoords, prevEnds);
         if (!ends) {
-            console.log(`${scriptName} parallelJunctionSnap: could not tell which end of seg ${currSeg.id} meets the previous carriageways — using the cached coordinate`);
+            log(`${scriptName} parallelJunctionSnap: could not tell which end of seg ${currSeg.id} meets the previous carriageways — using the cached coordinate`);
             return null;
         }
 
@@ -2827,7 +2867,7 @@ Migrated to WME SDK by kid4rm90s
         };
 
         const snap = { left: pointFor(prevLeftSdk), right: pointFor(prevRightSdk), node: nodeCoord };
-        console.log(`${scriptName} parallelJunctionSnap: seg ${currSeg.id} junction at its ` +
+        log(`${scriptName} parallelJunctionSnap: seg ${currSeg.id} junction at its ` +
             `${ends.end === 0 ? 'start' : 'end'} [${nodeCoord[0].toFixed(6)},${nodeCoord[1].toFixed(6)}] —`,
             'left=', snap.left ? JSON.stringify(snap.left) : 'collinear (cached end used)',
             'right=', snap.right ? JSON.stringify(snap.right) : 'collinear (cached end used)');
@@ -2995,7 +3035,38 @@ Migrated to WME SDK by kid4rm90s
             } else if (drift !== null && drift > ADD_NODE_TOLERANCE_M) {
                 console.warn(`${detail}  ← MISMATCH: node placed off the intended point`);
             } else {
-                log(`${detail}  ok`);
+                log(`${detail}  nodeCoord=${JSON.stringify(sdkNode.geometry.coordinates)}  ok`);
+            }
+
+            // Descartes error 705 invariant: every segment connected to this node must
+            // have its attached edge coordinate match the node's coordinate exactly.
+            const nodeCoords = sdkNode.geometry.coordinates;
+            for (const segId of intended) {
+                const seg = await sdk.DataModel.Segments.getById({ segmentId: segId });
+                if (!seg?.geometry?.coordinates?.length) {
+                    console.warn(`${scriptName} connectSegments 705-check (${conn.side}): seg ${segId} missing geometry`);
+                    continue;
+                }
+                const c = seg.geometry.coordinates;
+                const isFrom = seg.fromNodeId === nodeId;
+                const isTo = seg.toNodeId === nodeId;
+                const edgeIdx = isFrom ? 0 : (isTo ? c.length - 1 : -1);
+                if (edgeIdx === -1) {
+                    console.warn(
+                        `${scriptName} connectSegments 705-check (${conn.side}): seg ${segId} ` +
+                        `fromNode=${seg.fromNodeId} toNode=${seg.toNodeId} does NOT reference node ${nodeId}`
+                    );
+                    continue;
+                }
+                const edgeCoord = c[edgeIdx];
+                const exact = edgeCoord[0] === nodeCoords[0] && edgeCoord[1] === nodeCoords[1];
+                const diffMm = distanceMetres(edgeCoord, nodeCoords) * 1000;
+                const msg =
+                    `${scriptName} connectSegments 705-check (${conn.side}): seg ${segId} ` +
+                    `${isFrom ? 'from' : 'to'}Node=${nodeId} edge#${edgeIdx}=${JSON.stringify(edgeCoord)} ` +
+                    `vs node=${JSON.stringify(nodeCoords)} (diff=${diffMm.toFixed(4)}mm, exact=${exact})`;
+                if (!exact) console.warn(`${msg}  ← CODE 705 MISMATCH!`);
+                else log(`${msg}  ok`);
             }
         }
     }
@@ -3008,7 +3079,7 @@ Migrated to WME SDK by kid4rm90s
     // already in WGS84.
     //
     async function createSegments(sel, displacement, connMode, junctionSnap = null) {
-        console.log(`${scriptName} createSegments: segId=`, sel.id, 'displacement=', displacement, 'connMode=', connMode, 'junctionSnap=', junctionSnap);
+        log(`${scriptName} createSegments: segId=`, sel.id, 'displacement=', displacement, 'connMode=', connMode, 'junctionSnap=', junctionSnap);
         // SDK: segment.geometry is already a GeoJSON LineString { type:'LineString', coordinates:[[lon,lat],...] }
         const geomCoords = sel.geometry.coordinates;
 
@@ -3096,7 +3167,7 @@ Migrated to WME SDK by kid4rm90s
         leftPoints.pop();
 
         // Split the original segment at midpoint using SDK
-        console.log(`${scriptName} createSegments: calling SplitSegment, leftPoints=`, leftPoints.length, 'rightPoints=', rightPoints.length);
+        log(`${scriptName} createSegments: calling SplitSegment, leftPoints=`, leftPoints.length, 'rightPoints=', rightPoints.length);
         const splitIds = await SplitSegment(sel);
         if (!splitIds) return null;
 
@@ -3143,7 +3214,7 @@ Migrated to WME SDK by kid4rm90s
         const leftSegId  = splitIds[0];
         const rightSegId = splitIds[1];
 
-        console.log(`${scriptName} createSegments: updateSegment geometry left=`, leftSegId, 'right=', rightSegId);
+        log(`${scriptName} createSegments: updateSegment geometry left=`, leftSegId, 'right=', rightSegId);
         // SDK: updateSegment with new geometry — sequential awaits preserve ActionManager order
         await sdk.DataModel.Segments.updateSegment({ segmentId: leftSegId,  geometry: newGeomLeft });
         await sdk.DataModel.Segments.updateSegment({ segmentId: rightSegId, geometry: newGeomRight });
@@ -3178,16 +3249,16 @@ Migrated to WME SDK by kid4rm90s
             await sdk.DataModel.Segments.updateSegment({ segmentId: rightSegId, direction: 'A_TO_B' });
         }
 
-        console.log(`${scriptName} createSegments done — returning`, splitIds);
+        log(`${scriptName} createSegments done — returning`, splitIds);
         return splitIds;
     }
     // Replaces legacy Waze/Action/SplitSegments require() pattern.
     // SDK: DataModel.Segments.splitSegment({ segmentId, splitPoint: GeoJSON Point })
     //
     async function SplitSegment(seg) {
-        console.log(`${scriptName} SplitSegment: segId=`, seg.id, 'coords=', seg.geometry.coordinates.length);
+        log(`${scriptName} SplitSegment: segId=`, seg.id, 'coords=', seg.geometry.coordinates.length);
         if (!(await sdk.DataModel.Segments.hasPermissions({ segmentId: seg.id }))) {
-            console.log(`${scriptName} SplitSegment: no permissions for segment`, seg.id);
+            log(`${scriptName} SplitSegment: no permissions for segment`, seg.id);
             return undefined;
         }
 
@@ -3270,6 +3341,17 @@ Migrated to WME SDK by kid4rm90s
 })();
 
 /* Changelog 
+2026.12.19.02 - Fixed Descartes save error 705 on multi-segment splits:
+                 - FIX: `pullCarriagewayEnd()` now moves an existing single-segment dead-end node via
+                   `sdk.DataModel.Nodes.moveNode()` before syncing segment geometry with
+                   `sdk.DataModel.Segments.updateSegment()`. Previously, `updateSegment()` updated the
+                   segment's edge coordinate without moving its existing dead-end node, and
+                   `Segments.connectSegments()` reused that unmoved node — leaving both connected
+                   segment edges ~13 mm off the node and triggering Descartes error 705 on save.
+                 - VERIFY: `verifyConnectedNodes()` now validates exact edge-to-node coordinate
+                   equality for both connected segments at every junction (warning on any mismatch).
+                 - DEBUG: routed all `console.log` calls through `log()` gated by `DEBUG` (`false`
+                   by default; set to `true` to show all console logs in DevTools).
 2026.12.01.02 - Added Scripts sidebar tab (`PS🅱️`), two-way distance sync, and smart keyboard shortcut:
                  - SIDEBAR TAB (`sdk.Sidebar.registerScriptTab()`): Mode A single-panel UI using verified
                    WME CSS custom properties (`--background_default`, `--surface_default`, `--content_p1`,
