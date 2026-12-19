@@ -53,7 +53,7 @@ Supports both **left-hand traffic (LHT)** and **right-hand traffic (RHT)** count
 
 > ⚠️ **Always verify the results** after a multi-segment split — especially turn restrictions at the newly created junction nodes.
 
-![Split Segments in Parallel demo](https://youtu.be/wJGkW6JCBzg)
+![Split Segments in Parallel demo](https://youtube.com/watch?v=wJGkW6JCBzg)
 
 ### Make It Parallel
 1. Select **two or more one-way segments** (e.g. the two carriageways of a divided road you want to realign).
